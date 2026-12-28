@@ -1,0 +1,73 @@
+namespace secretd.paths
+
+@derive(Eq, Show)
+pub struct PathError {
+    pub message: str
+}
+
+pub fn app_data_directory() -> str needs { std.sys.Env } fails { PathError } {
+    if std.sys.Env.var("SECRET_D_DATA_DIR") is .Some(dir) {
+        return dir
+    }
+    let is_macos = std.os.target() is .MacOs
+    app_data_directory_from(
+        std.sys.Env.var("HOME"),
+        std.sys.Env.var("XDG_DATA_HOME"),
+        is_macos,
+    )?
+}
+
+pub fn app_data_directory_from(
+    home: Option<str>,
+    xdg_data_home: Option<str>,
+    macos: bool,
+) -> str fails { PathError } {
+    let .Some(home_dir) = home else {
+        fail PathError { message: "HOME is not set" }
+    }
+    if macos {
+        let lib = std.path.join(home_dir, "Library")
+        let app_sup = std.path.join(lib, "Application Support")
+        return std.path.join(app_sup, "secretd")
+    }
+    let base = match xdg_data_home {
+        .Some(xdg) => xdg
+        .None => std.path.join(std.path.join(home_dir, ".local"), "share")
+    }
+    std.path.join(base, "secretd")
+}
+
+pub fn default_vault_path() -> str needs { std.sys.Env } fails { PathError } {
+    std.path.join(app_data_directory()?, "vault.json")
+}
+
+pub fn default_runtime_path() -> str needs { std.sys.Env } fails { PathError } {
+    std.path.join(app_data_directory()?, "runtime.json")
+}
+
+pub fn cli_runtime_path() -> str needs { std.sys.Env } fails { PathError } {
+    if std.sys.Env.var("SECRET_D_RUNTIME") is .Some(p) {
+        return p
+    }
+    default_runtime_path()?
+}
+
+pub fn ensure_parent(path: str) -> str fails { PathError } {
+    try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound {} => fail PathError { message: "$path has no parent directory" }
+    }
+}
+
+test "matches existing platform paths" {
+    let home: Option<str> = .Some("/Users/example")
+    let none: Option<str> = .None
+    let mac = app_data_directory_from(home, none, true)?
+    assert mac == "/Users/example/Library/Application Support/secretd"
+    let linux = app_data_directory_from(home, none, false)?
+    assert linux == "/Users/example/.local/share/secretd"
+    let xdg: Option<str> = .Some("/custom/data")
+    let linux_xdg = app_data_directory_from(home, xdg, false)?
+    assert linux_xdg == "/custom/data/secretd"
+}

@@ -1,0 +1,142 @@
+namespace secretd.tray
+
+@derive(Copy, Eq, Show)
+pub enum TrayEvent {
+    None
+    Show
+    Toggle
+    Lock
+    Quit
+}
+
+pub shareable extern service TraySys {
+    fn configure_accessory_app() = "secretd_configure_accessory_app"
+    fn tray_init(rgba: [u8], width: u32, height: u32, unlocked: u8, pending_count: u32) -> i32 = "secretd_tray_init"
+    fn tray_set_icon(rgba: [u8], width: u32, height: u32) = "secretd_tray_set_icon"
+    fn tray_set_tooltip(tooltip: std.ffi.CStr) = "secretd_tray_set_tooltip"
+    fn tray_rebuild_menu(unlocked: u8, pending_count: u32) = "secretd_tray_rebuild_menu"
+    fn tray_wake_fd() -> i32 = "secretd_tray_wake_fd"
+    fn tray_poll_event() -> i32 = "secretd_tray_poll_event"
+    fn tray_notify_state() = "secretd_tray_notify_state"
+    fn tray_take_state_dirty() -> i32 = "secretd_tray_take_state_dirty"
+    fn tray_shutdown() = "secretd_tray_shutdown"
+    fn pipe_open(mut read_fd: i32, mut write_fd: i32) -> i32 = "secretd_pipe_open"
+    fn pipe_wake(write_fd: i32) = "secretd_pipe_wake"
+    fn pipe_close(fd: i32) = "secretd_pipe_close"
+    fn wait_readable(fd: i32, wake_fd: i32, timeout_ms: i32) -> i32 = "secretd_wait_readable"
+    fn spawn_detached(exe_path: std.ffi.CStr, show_flag: u8) -> i32 = "secretd_spawn_detached"
+    fn socket_ports(fd: i32, mut local_port: u16, mut peer_port: u16) -> i32 = "secretd_socket_ports"
+    fn chmod_path(path: std.ffi.CStr, mode: u32) -> i32 = "secretd_chmod_path"
+}
+
+pub fn configure_accessory_app() needs { TraySys } {
+    TraySys.configure_accessory_app()
+}
+
+pub fn init_tray(rgba: [u8], width: u32, height: u32, unlocked: bool, pending_count: u32) -> bool needs { TraySys } {
+    let flag: u8 = if unlocked { 1u8 } else { 0u8 }
+    TraySys.tray_init(rgba, width, height, flag, pending_count) == 0i32
+}
+
+pub fn set_icon(rgba: [u8], width: u32, height: u32) needs { TraySys } {
+    TraySys.tray_set_icon(rgba, width, height)
+}
+
+pub fn set_tooltip(tooltip: str) needs { TraySys } {
+    provide { std.mem.Arena } {
+        let ok = try {
+            let cs = std.ffi.CStr.from_str(tooltip)?
+            TraySys.tray_set_tooltip(cs)
+            true
+        } catch {
+            std.Malformed {} => false
+        }
+        let _ = ok
+    }
+}
+
+pub fn rebuild_menu(unlocked: bool, pending_count: u32) needs { TraySys } {
+    let flag: u8 = if unlocked { 1u8 } else { 0u8 }
+    TraySys.tray_rebuild_menu(flag, pending_count)
+}
+
+pub fn wake_fd() -> i32 needs { TraySys } {
+    TraySys.tray_wake_fd()
+}
+
+pub fn poll_event() -> TrayEvent needs { TraySys } {
+    match TraySys.tray_poll_event() {
+        1i32 => .Show
+        2i32 => .Toggle
+        3i32 => .Lock
+        4i32 => .Quit
+        _ => .None
+    }
+}
+
+pub fn notify_state() needs { TraySys } {
+    TraySys.tray_notify_state()
+}
+
+pub fn take_state_dirty() -> bool needs { TraySys } {
+    TraySys.tray_take_state_dirty() != 0i32
+}
+
+pub fn pipe_open() -> Option<(i32, i32)> needs { TraySys } {
+    let read_fd: i32 = -1i32
+    let write_fd: i32 = -1i32
+    if TraySys.pipe_open(mut read_fd, mut write_fd) == 0i32 {
+        .Some((read_fd, write_fd))
+    } else {
+        .None
+    }
+}
+
+pub fn pipe_wake(write_fd: i32) needs { TraySys } {
+    TraySys.pipe_wake(write_fd)
+}
+
+pub fn pipe_close(fd: i32) needs { TraySys } {
+    TraySys.pipe_close(fd)
+}
+
+pub fn wait_readable(fd: std.os.Fd, wake_fd: i32, timeout_ms: i32) -> i32 needs { TraySys } {
+    TraySys.wait_readable(fd.borrow().raw_fd(), wake_fd, timeout_ms)
+}
+
+pub fn shutdown_tray() needs { TraySys } {
+    TraySys.tray_shutdown()
+}
+
+pub fn spawn_detached(exe_path: str, show: bool) -> bool needs { TraySys } {
+    let flag: u8 = if show { 1u8 } else { 0u8 }
+    provide { std.mem.Arena } {
+        try {
+            let cs = std.ffi.CStr.from_str(exe_path)?
+            TraySys.spawn_detached(cs, flag) == 0i32
+        } catch {
+            std.Malformed {} => false
+        }
+    }
+}
+
+pub fn socket_ports(fd: std.os.Fd) -> Option<(u16, u16)> needs { TraySys } {
+    let local_port: u16 = 0u16
+    let peer_port: u16 = 0u16
+    if TraySys.socket_ports(fd.borrow().raw_fd(), mut local_port, mut peer_port) == 0i32 {
+        .Some((local_port, peer_port))
+    } else {
+        .None
+    }
+}
+
+pub fn chmod_path(path: str, mode: u32) -> bool needs { TraySys } {
+    provide { std.mem.Arena } {
+        try {
+            let cs = std.ffi.CStr.from_str(path)?
+            TraySys.chmod_path(cs, mode) == 0i32
+        } catch {
+            std.Malformed {} => false
+        }
+    }
+}

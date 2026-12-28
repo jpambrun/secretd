@@ -1,0 +1,1293 @@
+namespace secretd.controller
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalDecision {
+    Deny
+    Once
+    Temporary
+}
+
+@derive(Eq, Show)
+pub enum RequestResolution {
+    Approved
+    Denied
+    Failed { pub error: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuditAction {
+    AllowedOnce
+    GrantedTemporarily
+    AutoGranted
+    Denied
+    TimedOut
+    Revoked
+    Unblocked
+    AwsAccessChanged { pub level: secretd.aws.AwsAccessLevel }
+}
+
+@derive(Eq, Show)
+pub struct AuditEntry {
+    pub id: str
+    pub occurred_at: u64
+    pub action: AuditAction
+    pub secret: str
+    pub ttl_seconds: Option<u64>
+    pub process: secretd.process.ProcessIdentity
+}
+
+@derive(Eq, Show)
+pub struct PendingRequest {
+    pub id: str
+    pub secret: str
+    pub verified: bool
+    pub process_tree: Vec<secretd.process.ProcessIdentity>
+    pub origin: secretd.process.ProcessIdentity
+    pub requested_at: u64
+}
+
+@derive(Eq, Show)
+pub struct PendingAwsCredentialRequest {
+    pub id: str
+    pub profile: str
+    pub verified: bool
+    pub process_tree: Vec<secretd.process.ProcessIdentity>
+    pub origin: secretd.process.ProcessIdentity
+    pub requested_at: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum AwsRequestResolution {
+    Approved { pub level: secretd.aws.AwsAccessLevel }
+    Denied
+}
+
+@derive(Eq, Show)
+pub enum AwsRequestOutcome {
+    Immediate { pub level: secretd.aws.AwsAccessLevel }
+    Denied
+    Pending { pub id: str }
+}
+
+@derive(Eq, Show)
+pub struct AwsCredentialGrant {
+    pub id: str
+    pub profile: str
+    pub level: secretd.aws.AwsAccessLevel
+    pub process: secretd.process.ProcessIdentity
+    pub created_at: u64
+    pub expires_at: u64
+}
+
+@derive(Eq, Show)
+pub struct AwsCredentialDenial {
+    pub id: str
+    pub profile: str
+    pub process: secretd.process.ProcessIdentity
+    pub created_at: u64
+    pub expires_at: u64
+}
+
+@derive(Eq, Show)
+pub struct AppSnapshot {
+    pub vault_exists: bool
+    pub unlocked: bool
+    pub secrets: Vec<secretd.vault.SecretSummary>
+    pub pending: Vec<PendingRequest>
+    pub pending_aws: Vec<PendingAwsCredentialRequest>
+    pub grants: Vec<secretd.grants.Grant>
+    pub aws_grants: Vec<AwsCredentialGrant>
+    pub aws_denials: Vec<AwsCredentialDenial>
+    pub audit: Vec<AuditEntry>
+    pub max_grant_seconds: u64
+    pub aws: Option<secretd.aws.AwsSettingsSummary>
+    pub aws_login: secretd.aws.AwsLoginStatus
+}
+
+@derive(Eq, Show)
+pub enum RequestOutcome {
+    Immediate { pub value: str }
+    Pending { pub id: str }
+}
+
+pub struct Controller {
+    vault: secretd.vault.VaultStore
+    grants: secretd.grants.GrantStore
+    pending: Map<str, PendingRequest>
+    secret_resolutions: Map<str, RequestResolution>
+    waiting_for_unlock: Set<str>
+    audit: Vec<AuditEntry>
+    pending_aws: Map<str, PendingAwsCredentialRequest>
+    aws_resolutions: Map<str, AwsRequestResolution>
+    aws_process_decisions: Vec<AwsCredentialGrant>
+    aws_process_denials: Vec<AwsCredentialDenial>
+    aws_login: secretd.aws.AwsLoginStatus
+}
+
+pub fn Controller.new(vault_path: str) -> Controller {
+    Controller {
+        vault: secretd.vault.VaultStore.new(vault_path)
+        grants: secretd.grants.GrantStore.new()
+        pending: Map.new<str, PendingRequest>()
+        secret_resolutions: Map.new<str, RequestResolution>()
+        waiting_for_unlock: Set.new<str>()
+        audit: []
+        pending_aws: Map.new<str, PendingAwsCredentialRequest>()
+        aws_resolutions: Map.new<str, AwsRequestResolution>()
+        aws_process_decisions: []
+        aws_process_denials: []
+        aws_login: .Idle
+    }
+}
+
+pub fn Controller.take_secret_resolution(mut c: Controller, id: str) -> Option<RequestResolution> {
+    c.secret_resolutions.remove(id)
+}
+
+pub fn Controller.take_aws_resolution(mut c: Controller, id: str) -> Option<AwsRequestResolution> {
+    c.aws_resolutions.remove(id)
+}
+
+pub fn Controller.snapshot(mut c: Controller) -> AppSnapshot needs { std.sys.Fs, std.sys.Clock } {
+    let now = secretd.grants.now_millis()
+    let kept_decisions: Vec<AwsCredentialGrant> = []
+    for d in c.aws_process_decisions {
+        if d.expires_at > now {
+            kept_decisions.push(d.clone())
+        }
+    }
+    c.aws_process_decisions = move kept_decisions
+
+    let kept_denials: Vec<AwsCredentialDenial> = []
+    for d in c.aws_process_denials {
+        if d.expires_at > now {
+            kept_denials.push(d.clone())
+        }
+    }
+    c.aws_process_denials = move kept_denials
+
+    let vault_exists = c.vault.exists() catch { secretd.vault.VaultError { .. } => false }
+    let unlocked = c.vault.unlocked()
+    let secrets: Vec<secretd.vault.SecretSummary> = if unlocked {
+        c.vault.list() catch { secretd.vault.VaultError { .. } => [] }
+    } else {
+        []
+    }
+
+    let pending: Vec<PendingRequest> = []
+    for k in c.pending.keys_view() {
+        if c.pending.lookup(k) is .Some(req) {
+            pending.push(move req)
+        }
+    }
+    pending.sort_by { (a: PendingRequest, b: PendingRequest) -> Ordering =>
+        if a.requested_at < b.requested_at {
+            .Less
+        } else if a.requested_at > b.requested_at {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let audit: Vec<AuditEntry> = []
+    let ai = c.audit.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        audit.push(c.audit[ai].clone())
+    }
+
+    let pending_aws: Vec<PendingAwsCredentialRequest> = []
+    for k in c.pending_aws.keys_view() {
+        if c.pending_aws.lookup(k) is .Some(req) {
+            pending_aws.push(move req)
+        }
+    }
+    pending_aws.sort_by { (a: PendingAwsCredentialRequest, b: PendingAwsCredentialRequest) -> Ordering =>
+        if a.requested_at < b.requested_at {
+            .Less
+        } else if a.requested_at > b.requested_at {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let aws: Option<secretd.aws.AwsSettingsSummary> = if unlocked {
+        let maybe_settings = c.vault.aws_settings() catch { secretd.vault.VaultError { .. } => .None }
+        match maybe_settings {
+            .Some(settings) => .Some(settings.summary())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    AppSnapshot {
+        vault_exists
+        unlocked
+        secrets
+        pending
+        pending_aws
+        grants: c.grants.list()
+        aws_grants: c.aws_process_decisions.clone()
+        aws_denials: c.aws_process_denials.clone()
+        audit
+        max_grant_seconds: secretd.grants.MAX_GRANT_SECONDS
+        aws
+        aws_login: c.aws_login.clone()
+    }
+}
+
+pub fn Controller.create_vault(mut c: Controller, password: str) needs { std.sys.Fs, std.sys.Random, secretd.tray.TraySys } fails { secretd.vault.VaultError } {
+    c.vault.create(password)?
+    c.prepare_waiting_requests()
+}
+
+pub fn Controller.unlock(mut c: Controller, password: str) needs { std.sys.Fs } fails { secretd.vault.VaultError } {
+    c.vault.unlock(password)?
+    c.prepare_waiting_requests()
+}
+
+pub fn Controller.lock(mut c: Controller) needs { std.sys.Clock, std.sys.Random } {
+    c.vault.lock()
+    let active_grants = c.grants.list()
+    for grant in active_grants {
+        c.revoke_grant(grant.id)
+    }
+    let pending_ids: Vec<str> = []
+    for k in c.pending.keys_view() {
+        pending_ids.push(k.clone())
+    }
+    for id in pending_ids {
+        let _ = try {
+            c.respond(id, .Deny, .None, .None)?
+            true
+        } catch {
+            secretd.vault.VaultError { .. } => false
+        }
+    }
+    let aws_ids: Vec<str> = []
+    for k in c.pending_aws.keys_view() {
+        aws_ids.push(k.clone())
+    }
+    for id in aws_ids {
+        c.aws_resolutions.insert(id.clone(), .Denied)
+        let _ = c.pending_aws.remove(id)
+    }
+    c.aws_process_decisions.clear()
+    c.aws_process_denials.clear()
+    c.aws_login = .Idle
+}
+
+pub fn Controller.save_secret(
+    mut c: Controller,
+    name: str,
+    value: str,
+    previous_name: Option<str>,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, secretd.tray.TraySys } fails { secretd.vault.VaultError } {
+    if previous_name is .Some(prev) {
+        if secretd.vault.normalize_secret_name(prev)? != secretd.vault.normalize_secret_name(name)? {
+            c.vault.rename(prev, name)?
+        }
+    }
+    c.vault.save_secret(name, value)?
+}
+
+pub fn Controller.reveal_secret(c: Controller, name: str) -> str fails { secretd.vault.VaultError } {
+    c.vault.reveal(name)?
+}
+
+pub fn Controller.delete_secret(mut c: Controller, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, secretd.tray.TraySys } fails { secretd.vault.VaultError } {
+    let normalized = secretd.vault.normalize_secret_name(name)?
+    c.vault.delete(normalized)?
+    let active_grants = c.grants.list()
+    for grant in active_grants {
+        if grant.resource == normalized {
+            c.revoke_grant(grant.id)
+        }
+    }
+}
+
+pub fn Controller.change_password(mut c: Controller, password: str) needs { std.sys.Fs, std.sys.Random, secretd.tray.TraySys } fails { secretd.vault.VaultError } {
+    c.vault.change_password(password)?
+}
+
+pub fn Controller.save_aws_configuration(
+    mut c: Controller,
+    configuration: secretd.aws.AwsConfiguration,
+) needs { std.sys.Fs, std.sys.Random, secretd.tray.TraySys } fails { secretd.vault.VaultError } {
+    let settings = match c.vault.aws_settings()? {
+        .Some(existing) => existing
+        .None => try {
+            secretd.aws.AwsSettings.from_configuration(configuration)?
+        } catch {
+            secretd.aws.AwsError { message } => fail secretd.vault.VaultError { message }
+        }
+    }
+    try {
+        settings.update_configuration(configuration)?
+    } catch {
+        secretd.aws.AwsError { message } => fail secretd.vault.VaultError { message }
+    }
+    c.vault.save_aws_settings(settings)?
+    c.aws_process_decisions.clear()
+    c.aws_process_denials.clear()
+    c.aws_login = .Idle
+}
+
+pub fn Controller.save_aws_connection(
+    mut c: Controller,
+    start_url: str,
+    sso_region: str,
+) needs { std.sys.Fs, std.sys.Random, secretd.tray.TraySys } fails { secretd.vault.VaultError } {
+    let targets: Vec<secretd.aws.AwsTarget> = match c.vault.aws_settings()? {
+        .Some(existing) => existing.targets
+        .None => []
+    }
+    c.save_aws_configuration(secretd.aws.AwsConfiguration {
+        start_url: start_url.clone()
+        sso_region: sso_region.clone()
+        targets
+    })?
+}
+
+pub fn Controller.prepare_aws_login(mut c: Controller) -> secretd.aws.AwsSettings fails { secretd.vault.VaultError } {
+    let settings = c.preview_aws_login()?
+    c.aws_login = .Starting
+    settings
+}
+
+pub fn Controller.preview_aws_login(c: Controller) -> secretd.aws.AwsSettings fails { secretd.vault.VaultError } {
+    if c.aws_login is .Starting | .AwaitingUser { .. } | .Discovering {
+        fail secretd.vault.VaultError { message: "AWS SSO login is already in progress" }
+    }
+    let .Some(settings) = c.vault.aws_settings()? else {
+        fail secretd.vault.VaultError { message: "Configure AWS SSO before logging in" }
+    }
+    try {
+        settings.validate()?
+    } catch {
+        secretd.aws.AwsError { message } => fail secretd.vault.VaultError { message }
+    }
+    settings
+}
+
+pub fn Controller.set_aws_login_status(mut c: Controller, status: secretd.aws.AwsLoginStatus) {
+    c.aws_login = status.clone()
+}
+
+pub fn Controller.complete_aws_login(
+    mut c: Controller,
+    result: Result<secretd.aws.AwsSettings, str>,
+) needs { std.sys.Fs, std.sys.Random, secretd.tray.TraySys } {
+    match result {
+        .Ok(settings) => {
+            let expires_at = match settings.token {
+                .Some(tok) => tok.access_token_expires_at
+                .None => 0u64
+            }
+            let persisted = try {
+                c.persist_aws_session(settings, true)?
+                Option<str>.None
+            } catch {
+                secretd.vault.VaultError { message } => .Some(message)
+            }
+            match persisted {
+                .None => c.aws_login = .LoggedIn { expires_at }
+                .Some(err) => c.aws_login = .Failed { error: err }
+            }
+        }
+        .Err(err) => c.aws_login = .Failed { error: err.clone() }
+    }
+}
+
+pub fn Controller.complete_aws_discovery_failure(
+    mut c: Controller,
+    settings: secretd.aws.AwsSettings,
+    error: str,
+) needs { std.sys.Fs, std.sys.Random, secretd.tray.TraySys } {
+    let persisted = try {
+        c.persist_aws_session(settings, false)?
+        Option<str>.None
+    } catch {
+        secretd.vault.VaultError { message } => .Some(message)
+    }
+    match persisted {
+        .None => c.aws_login = .Failed { error: error.clone() }
+        .Some(pe) => c.aws_login = .Failed { error: "$error; the AWS session could not be saved: $pe" }
+    }
+}
+
+pub fn Controller.begin_aws_request(
+    mut c: Controller,
+    profile_input: str,
+    raw_tree: [secretd.process.ProcessIdentity],
+    verified: bool,
+) -> AwsRequestOutcome needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { secretd.vault.VaultError } {
+    let profile = normalize_aws_profile(profile_input)?
+    c.prune_exited_aws_grants()
+    let now = secretd.grants.now_millis()
+    let kept_denials: Vec<AwsCredentialDenial> = []
+    for d in c.aws_process_denials {
+        if d.expires_at > now {
+            kept_denials.push(d.clone())
+        }
+    }
+    c.aws_process_denials = move kept_denials
+
+    let process_tree = secretd.process.omit_secretd_client_processes(raw_tree)
+    if process_tree.is_empty() {
+        fail secretd.vault.VaultError { message: "Unable to determine the requesting process" }
+    }
+    let origin = process_tree[0].clone()
+
+    if verified {
+        for denial in c.aws_process_denials {
+            if denial.profile == profile {
+                for proc in process_tree {
+                    if secretd.process.same_process(denial.process, proc) {
+                        return .Denied
+                    }
+                }
+            }
+        }
+    }
+
+    if c.vault.unlocked() {
+        let .Some(settings) = c.vault.aws_settings()? else {
+            fail secretd.vault.VaultError { message: "AWS SSO is not configured in secretd" }
+        }
+        let _ = try {
+            settings.target(profile)?
+        } catch {
+            secretd.aws.AwsError { message } => fail secretd.vault.VaultError { message }
+        }
+        if verified {
+            let matched_level: Option<secretd.aws.AwsAccessLevel> = .None
+            for proc in process_tree {
+                let i = c.aws_process_decisions.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if c.aws_process_decisions[i].profile == profile
+                        && secretd.process.same_process(c.aws_process_decisions[i].process, proc)
+                    {
+                        matched_level = .Some(c.aws_process_decisions[i].level)
+                        break
+                    }
+                }
+                if matched_level is .Some(_) {
+                    break
+                }
+            }
+            if matched_level is .Some(level) {
+                c.record_audit(AuditEntry {
+                    id: ""
+                    occurred_at: 0u64
+                    action: .AutoGranted
+                    secret: aws_audit_resource(profile)
+                    ttl_seconds: .None
+                    process: origin
+                })
+                return .Immediate { level }
+            }
+        }
+    }
+
+    let id = secretd.grants.new_uuid_v4()
+    let request = PendingAwsCredentialRequest {
+        id: id.clone()
+        profile
+        verified
+        process_tree
+        origin
+        requested_at: secretd.grants.now_millis()
+    }
+    c.pending_aws.insert(id.clone(), move request)
+    .Pending { id }
+}
+
+pub fn Controller.prune_exited_aws_grants(mut c: Controller) needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let now = secretd.grants.now_millis()
+    let kept: Vec<AwsCredentialGrant> = []
+    for decision in c.aws_process_decisions {
+        if decision.expires_at > now && secretd.process.process_is_alive(decision.process) {
+            kept.push(decision.clone())
+        }
+    }
+    c.aws_process_decisions = move kept
+}
+
+pub fn Controller.respond_aws(
+    mut c: Controller,
+    id: str,
+    level: Option<secretd.aws.AwsAccessLevel>,
+    grant_process: Option<secretd.process.ProcessIdentity>,
+    ttl_seconds: Option<u64>,
+) needs { std.sys.Clock, std.sys.Random } fails { secretd.vault.VaultError } {
+    c.respond_aws_with_denial(id, level, grant_process, ttl_seconds, true)?
+}
+
+pub fn Controller.dismiss_aws_request(mut c: Controller, id: str) needs { std.sys.Clock, std.sys.Random } fails { secretd.vault.VaultError } {
+    c.respond_aws_with_denial(id, .None, .None, .None, false)?
+}
+
+priv fn Controller.respond_aws_with_denial(
+    mut c: Controller,
+    id: str,
+    level: Option<secretd.aws.AwsAccessLevel>,
+    grant_process: Option<secretd.process.ProcessIdentity>,
+    ttl_seconds: Option<u64>,
+    remember_denial: bool,
+) needs { std.sys.Clock, std.sys.Random } fails { secretd.vault.VaultError } {
+    let .Some(request) = c.pending_aws.lookup(id) else {
+        fail secretd.vault.VaultError { message: "Request is no longer pending" }
+    }
+
+    let boundary: Option<secretd.process.ProcessIdentity> = if request.verified && (level is .Some(_) || remember_denial) {
+        .Some(validated_grant_process(request.process_tree.view_of(), request.origin, grant_process)?)
+    } else {
+        .None
+    }
+
+    let resolution: AwsRequestResolution = match level {
+        .Some(lv) => {
+            if !c.vault.unlocked() {
+                fail secretd.vault.VaultError { message: "Vault is locked" }
+            }
+            let .Some(settings) = c.vault.aws_settings()? else {
+                fail secretd.vault.VaultError { message: "AWS SSO is not configured in secretd" }
+            }
+            let _ = try {
+                settings.target(request.profile)?
+            } catch {
+                secretd.aws.AwsError { message } => fail secretd.vault.VaultError { message }
+            }
+            let audit_process = match boundary {
+                .Some(gp) => {
+                    let ttl = validated_grant_seconds(ttl_seconds)?
+                    let kept_dec: Vec<AwsCredentialGrant> = []
+                    for d in c.aws_process_decisions {
+                        if d.profile != request.profile || !secretd.process.same_process(d.process, gp) {
+                            kept_dec.push(d.clone())
+                        }
+                    }
+                    c.aws_process_decisions = move kept_dec
+                    let now = secretd.grants.now_millis()
+                    c.aws_process_decisions.push(AwsCredentialGrant {
+                        id: secretd.grants.new_uuid_v4()
+                        profile: request.profile.clone()
+                        level: lv
+                        process: gp.clone()
+                        created_at: now
+                        expires_at: secretd.grants.saturating_add_u64(
+                            now,
+                            secretd.grants.saturating_mul_u64(ttl, 1_000u64),
+                        )
+                    })
+                    let kept_den: Vec<AwsCredentialDenial> = []
+                    for d in c.aws_process_denials {
+                        if d.profile != request.profile || !secretd.process.same_process(d.process, gp) {
+                            kept_den.push(d.clone())
+                        }
+                    }
+                    c.aws_process_denials = move kept_den
+                    gp.clone()
+                }
+                .None => request.origin.clone()
+            }
+            let audit_ttl: Option<u64> = if request.verified {
+                .Some(ttl_seconds ?? secretd.grants.DEFAULT_GRANT_SECONDS)
+            } else {
+                .None
+            }
+            c.record_audit(AuditEntry {
+                id: ""
+                occurred_at: 0u64
+                action: if request.verified { .GrantedTemporarily } else { .AllowedOnce }
+                secret: aws_audit_resource(request.profile)
+                ttl_seconds: audit_ttl
+                process: audit_process
+            })
+            .Approved { level: lv }
+        }
+        .None => {
+            if boundary is .Some(gp) {
+                c.remember_aws_denial(request.profile, gp)
+            }
+            let audit_ttl: Option<u64> = if request.verified && remember_denial {
+                .Some(secretd.grants.DEFAULT_GRANT_SECONDS)
+            } else {
+                .None
+            }
+            let audit_proc = match boundary {
+                .Some(gp) => gp.clone()
+                .None => request.origin.clone()
+            }
+            c.record_audit(AuditEntry {
+                id: ""
+                occurred_at: 0u64
+                action: .Denied
+                secret: aws_audit_resource(request.profile)
+                ttl_seconds: audit_ttl
+                process: audit_proc
+            })
+            .Denied
+        }
+    }
+
+    let _ = c.pending_aws.remove(id)
+    c.aws_resolutions.insert(id.clone(), resolution)
+    if boundary is .Some(proc) {
+        c.resolve_pending_aws_requests(request.profile, proc, resolution)
+    }
+}
+
+priv fn Controller.resolve_pending_aws_requests(
+    mut c: Controller,
+    profile: str,
+    process: secretd.process.ProcessIdentity,
+    resolution: AwsRequestResolution,
+) needs { std.sys.Clock, std.sys.Random } {
+    let matched: Vec<PendingAwsCredentialRequest> = []
+    for k in c.pending_aws.keys_view() {
+        if c.pending_aws.lookup(k) is .Some(req) {
+            if req.verified && req.profile == profile {
+                let in_tree = for anc in req.process_tree {
+                    if secretd.process.same_process(process, anc) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if in_tree {
+                    matched.push(move req)
+                }
+            }
+        }
+    }
+    for req in matched {
+        let _ = c.pending_aws.remove(req.id)
+        c.aws_resolutions.insert(req.id.clone(), resolution)
+        c.record_audit(AuditEntry {
+            id: ""
+            occurred_at: 0u64
+            action: match resolution {
+                .Approved { .. } => .AutoGranted
+                .Denied => .Denied
+            }
+            secret: aws_audit_resource(profile)
+            ttl_seconds: .None
+            process: req.origin.clone()
+        })
+    }
+}
+
+pub fn Controller.timeout_aws_request(mut c: Controller, id: str) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(request) = c.pending_aws.remove(id) else {
+        return
+    }
+    if request.verified {
+        c.remember_aws_denial(request.profile, request.origin)
+        c.resolve_pending_aws_requests(request.profile, request.origin, .Denied)
+    }
+    let audit_ttl: Option<u64> = if request.verified {
+        .Some(secretd.grants.DEFAULT_GRANT_SECONDS)
+    } else {
+        .None
+    }
+    c.record_audit(AuditEntry {
+        id: ""
+        occurred_at: 0u64
+        action: .TimedOut
+        secret: aws_audit_resource(request.profile)
+        ttl_seconds: audit_ttl
+        process: request.origin
+    })
+}
+
+priv fn Controller.remember_aws_denial(
+    mut c: Controller,
+    profile: str,
+    process: secretd.process.ProcessIdentity,
+) needs { std.sys.Clock, std.sys.Random } {
+    let kept: Vec<AwsCredentialDenial> = []
+    for d in c.aws_process_denials {
+        if d.profile != profile || !secretd.process.same_process(d.process, process) {
+            kept.push(d.clone())
+        }
+    }
+    c.aws_process_denials = move kept
+    let now = secretd.grants.now_millis()
+    c.aws_process_denials.push(AwsCredentialDenial {
+        id: secretd.grants.new_uuid_v4()
+        profile: profile.clone()
+        process: process.clone()
+        created_at: now
+        expires_at: secretd.grants.saturating_add_u64(now, secretd.grants.DEFAULT_GRANT_SECONDS * 1_000u64)
+    })
+}
+
+pub fn Controller.revoke_aws_denial(mut c: Controller, id: str) needs { std.sys.Clock, std.sys.Random } {
+    let i: u64 = 0
+    while i < c.aws_process_denials.len() {
+        if c.aws_process_denials[i].id == id {
+            let denial = c.aws_process_denials.remove(i) catch { std.NotFound {} => return }
+            c.record_audit(AuditEntry {
+                id: ""
+                occurred_at: 0u64
+                action: .Unblocked
+                secret: aws_audit_resource(denial.profile)
+                ttl_seconds: .None
+                process: denial.process
+            })
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn Controller.revoke_aws_grant(mut c: Controller, id: str) needs { std.sys.Clock, std.sys.Random } {
+    let i: u64 = 0
+    while i < c.aws_process_decisions.len() {
+        if c.aws_process_decisions[i].id == id {
+            let grant = c.aws_process_decisions.remove(i) catch { std.NotFound {} => return }
+            c.record_audit(AuditEntry {
+                id: ""
+                occurred_at: 0u64
+                action: .Revoked
+                secret: aws_audit_resource(grant.profile)
+                ttl_seconds: .None
+                process: grant.process
+            })
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn Controller.set_aws_grant_level(
+    mut c: Controller,
+    id: str,
+    level: secretd.aws.AwsAccessLevel,
+) needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { secretd.vault.VaultError } {
+    if !c.vault.unlocked() {
+        fail secretd.vault.VaultError { message: "Vault is locked" }
+    }
+    c.prune_exited_aws_grants()
+    let i: u64 = 0
+    while i < c.aws_process_decisions.len() {
+        if c.aws_process_decisions[i].id == id {
+            if c.aws_process_decisions[i].level == level {
+                return
+            }
+            c.aws_process_decisions[i].level = level
+            let profile = c.aws_process_decisions[i].profile.clone()
+            let process = c.aws_process_decisions[i].process.clone()
+            c.record_audit(AuditEntry {
+                id: ""
+                occurred_at: 0u64
+                action: .AwsAccessChanged { level }
+                secret: aws_audit_resource(profile)
+                ttl_seconds: .None
+                process
+            })
+            return
+        }
+        i += 1u64
+    }
+    fail secretd.vault.VaultError { message: "Grant is no longer active" }
+}
+
+pub fn Controller.extend_aws_grant(mut c: Controller, id: str) needs { std.sys.Clock } {
+    let now = secretd.grants.now_millis()
+    let cap = secretd.grants.saturating_add_u64(
+        now,
+        secretd.grants.saturating_mul_u64(secretd.grants.MAX_GRANT_SECONDS, 1_000u64),
+    )
+    let ext = secretd.grants.saturating_mul_u64(secretd.grants.GRANT_EXTENSION_SECONDS, 1_000u64)
+    let i: u64 = 0
+    while i < c.aws_process_decisions.len() {
+        if c.aws_process_decisions[i].id == id && c.aws_process_decisions[i].expires_at > now {
+            let next = secretd.grants.saturating_add_u64(c.aws_process_decisions[i].expires_at, ext)
+            c.aws_process_decisions[i].expires_at = if next < cap { next } else { cap }
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn Controller.aws_credential_context(c: Controller) -> secretd.aws.AwsSettings fails { secretd.vault.VaultError } {
+    let .Some(settings) = c.vault.aws_settings()? else {
+        fail secretd.vault.VaultError { message: "AWS SSO is not configured in secretd" }
+    }
+    settings
+}
+
+pub fn Controller.persist_aws_settings(
+    mut c: Controller,
+    settings: secretd.aws.AwsSettings,
+) needs { std.sys.Fs, std.sys.Random, secretd.tray.TraySys } fails { secretd.vault.VaultError } {
+    c.persist_aws_session(settings, false)?
+}
+
+priv fn Controller.persist_aws_session(
+    mut c: Controller,
+    session: secretd.aws.AwsSettings,
+    include_discovery: bool,
+) needs { std.sys.Fs, std.sys.Random, secretd.tray.TraySys } fails { secretd.vault.VaultError } {
+    let .Some(current) = c.vault.aws_settings()? else {
+        fail secretd.vault.VaultError { message: "AWS SSO is not configured in secretd" }
+    }
+    if current.start_url != session.start_url || current.sso_region != session.sso_region {
+        fail secretd.vault.VaultError {
+            message: "AWS SSO setup changed while the operation was in progress; retry it"
+        }
+    }
+    current.registration = session.registration.clone()
+    current.token = session.token.clone()
+    if include_discovery {
+        let discovered = session.discovered_accounts.clone()
+        let kept_targets: Vec<secretd.aws.AwsTarget> = []
+        for target in current.targets {
+            let keep = for account in discovered {
+                if account.account_id == target.account_id
+                    && account.roles.contains(target.read_only_role)
+                    && account.roles.contains(target.admin_role)
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if keep {
+                kept_targets.push(target.clone())
+            }
+        }
+        current.targets = move kept_targets
+        current.discovered_accounts = move discovered
+        current.discovery_complete = session.discovery_complete
+    }
+    c.vault.save_aws_settings(current)?
+}
+
+pub fn Controller.revoke_grant(mut c: Controller, id: str) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(grant) = c.grants.revoke(id) else {
+        return
+    }
+    c.record_audit(AuditEntry {
+        id: ""
+        occurred_at: 0u64
+        action: .Revoked
+        secret: grant.resource
+        ttl_seconds: .None
+        process: grant.process
+    })
+}
+
+pub fn Controller.begin_request(
+    mut c: Controller,
+    secret_input: str,
+    raw_tree: [secretd.process.ProcessIdentity],
+    verified: bool,
+) -> RequestOutcome needs { std.sys.Clock, std.sys.Random } fails { secretd.vault.VaultError } {
+    let secret = secretd.vault.normalize_secret_name(secret_input)?
+    let process_tree = secretd.process.omit_secretd_client_processes(raw_tree)
+    if process_tree.is_empty() {
+        fail secretd.vault.VaultError { message: "Unable to determine the requesting process" }
+    }
+    let origin = process_tree[0].clone()
+    if !c.vault.unlocked() {
+        return c.queue_request(secret, move process_tree, move origin, verified, true)
+    }
+    let _ = c.vault.reveal(secret)?
+    if verified && c.grants.find(secret, process_tree.view_of()) is .Some(_) {
+        c.record_audit(AuditEntry {
+            id: ""
+            occurred_at: 0u64
+            action: .AutoGranted
+            secret: secret.clone()
+            ttl_seconds: .None
+            process: move origin
+        })
+        let value = c.vault.reveal(secret)?
+        return .Immediate { value }
+    }
+    c.queue_request(secret, move process_tree, move origin, verified, false)
+}
+
+priv fn Controller.queue_request(
+    mut c: Controller,
+    secret: str,
+    move process_tree: Vec<secretd.process.ProcessIdentity>,
+    move origin: secretd.process.ProcessIdentity,
+    verified: bool,
+    waiting_for_unlock: bool,
+) -> RequestOutcome needs { std.sys.Clock, std.sys.Random } {
+    let id = secretd.grants.new_uuid_v4()
+    let request = PendingRequest {
+        id: id.clone()
+        secret: secret.clone()
+        verified
+        process_tree: move process_tree
+        origin: move origin
+        requested_at: secretd.grants.now_millis()
+    }
+    c.pending.insert(id.clone(), move request)
+    if waiting_for_unlock {
+        let _ = c.waiting_for_unlock.insert(id.clone())
+    }
+    .Pending { id }
+}
+
+priv fn Controller.prepare_waiting_requests(mut c: Controller) {
+    let ids: Vec<str> = []
+    for k in c.waiting_for_unlock.items_view() {
+        ids.push(k.clone())
+    }
+    c.waiting_for_unlock = Set.new<str>()
+    for id in ids {
+        let secret_opt: Option<str> = match c.pending.get_view(id) {
+            .Some(req) => .Some(req.secret.clone())
+            .None => .None
+        }
+        let .Some(secret) = secret_opt else { continue }
+        let err_opt: Option<str> = try {
+            let _ = c.vault.reveal(secret)?
+            Option<str>.None
+        } catch {
+            secretd.vault.VaultError { message } => .Some(message)
+        }
+        if err_opt is .Some(err) {
+            let _ = c.pending.remove(id)
+            c.secret_resolutions.insert(id.clone(), .Failed { error: err })
+        }
+    }
+}
+
+pub fn Controller.respond(
+    mut c: Controller,
+    id: str,
+    decision: ApprovalDecision,
+    ttl_seconds: Option<u64>,
+    grant_process_opt: Option<secretd.process.ProcessIdentity>,
+) needs { std.sys.Clock, std.sys.Random } fails { secretd.vault.VaultError } {
+    let .Some(request) = c.pending.lookup(id) else {
+        fail secretd.vault.VaultError { message: "Request is no longer pending" }
+    }
+
+    if c.waiting_for_unlock.contains(id) && !(decision is .Deny) {
+        fail secretd.vault.VaultError { message: "Vault is locked" }
+    }
+    if decision is .Temporary && !request.verified {
+        fail secretd.vault.VaultError { message: "Unverified requests can only be allowed once" }
+    }
+
+    let grant_process: Option<secretd.process.ProcessIdentity> = if decision is .Temporary {
+        .Some(validated_grant_process(request.process_tree.view_of(), request.origin, grant_process_opt)?)
+    } else {
+        .None
+    }
+
+    if grant_process is .Some(gp) {
+        let ttl = validated_grant_seconds(ttl_seconds)?
+        let _ = try {
+            c.grants.add(request.secret, gp, ttl)?
+        } catch {
+            secretd.grants.GrantError { message } => fail secretd.vault.VaultError { message }
+        }
+    }
+
+    let audit_ttl: Option<u64> = if decision is .Temporary {
+        .Some(ttl_seconds ?? secretd.grants.DEFAULT_GRANT_SECONDS)
+    } else {
+        .None
+    }
+    let audit_proc = match grant_process {
+        .Some(gp) => gp.clone()
+        .None => request.origin.clone()
+    }
+    c.record_audit(AuditEntry {
+        id: ""
+        occurred_at: 0u64
+        action: match decision {
+            .Deny => .Denied
+            .Once => .AllowedOnce
+            .Temporary => .GrantedTemporarily
+        }
+        secret: request.secret.clone()
+        ttl_seconds: audit_ttl
+        process: audit_proc
+    })
+
+    let _ = c.pending.remove(id)
+    let _ = c.waiting_for_unlock.remove(id)
+    let resolution: RequestResolution = if decision is .Deny { .Denied } else { .Approved }
+    c.secret_resolutions.insert(id.clone(), move resolution)
+
+    if grant_process is .Some(proc) {
+        let matched: Vec<PendingRequest> = []
+        for k in c.pending.keys_view() {
+            if c.pending.lookup(k) is .Some(p) {
+                if p.verified && p.secret == request.secret {
+                    let in_tree = for anc in p.process_tree {
+                        if secretd.process.same_process(proc, anc) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if in_tree {
+                        matched.push(move p)
+                    }
+                }
+            }
+        }
+        for p in matched {
+            let _ = c.pending.remove(p.id)
+            let _ = c.waiting_for_unlock.remove(p.id)
+            c.secret_resolutions.insert(p.id.clone(), .Approved)
+            c.record_audit(AuditEntry {
+                id: ""
+                occurred_at: 0u64
+                action: .AutoGranted
+                secret: p.secret.clone()
+                ttl_seconds: .None
+                process: p.origin.clone()
+            })
+        }
+    }
+}
+
+pub fn Controller.timeout_request(mut c: Controller, id: str) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(request) = c.pending.remove(id) else {
+        return
+    }
+    let _ = c.waiting_for_unlock.remove(id)
+    c.record_audit(AuditEntry {
+        id: ""
+        occurred_at: 0u64
+        action: .TimedOut
+        secret: request.secret
+        ttl_seconds: .None
+        process: request.origin
+    })
+}
+
+pub fn Controller.release_after_approval(c: Controller, secret: str) -> str fails { secretd.vault.VaultError } {
+    c.vault.reveal(secret)?
+}
+
+priv fn Controller.record_audit(mut c: Controller, move entry: AuditEntry) needs { std.sys.Clock, std.sys.Random } {
+    let rec = AuditEntry {
+        id: secretd.grants.new_uuid_v4()
+        occurred_at: secretd.grants.now_millis()
+        ..move entry
+    }
+    c.audit.push(move rec)
+    if c.audit.len() > 500u64 {
+        let start = c.audit.len() - 500u64
+        let trimmed: Vec<AuditEntry> = []
+        let i = start
+        while i < c.audit.len() {
+            trimmed.push(c.audit[i].clone())
+            i += 1u64
+        }
+        c.audit = move trimmed
+    }
+}
+
+pub fn Controller.extend_grant(mut c: Controller, id: str) needs { std.sys.Clock } {
+    let _ = c.grants.extend(id)
+}
+
+priv fn normalize_aws_profile(profile: str) -> str fails { secretd.vault.VaultError } {
+    let trimmed = profile.trim()
+    try {
+        secretd.aws.validate_aws_profile(trimmed)?
+    } catch {
+        secretd.aws.AwsError { message } => fail secretd.vault.VaultError { message }
+    }
+    trimmed
+}
+
+priv fn aws_audit_resource(profile: str) -> str {
+    "aws/$profile"
+}
+
+priv fn validated_grant_process(
+    process_tree: [secretd.process.ProcessIdentity],
+    origin: secretd.process.ProcessIdentity,
+    selected_opt: Option<secretd.process.ProcessIdentity>,
+) -> secretd.process.ProcessIdentity fails { secretd.vault.VaultError } {
+    let selected = match selected_opt {
+        .Some(p) => p.clone()
+        .None => origin.clone()
+    }
+    if secretd.process.is_launchd_process(selected) {
+        fail secretd.vault.VaultError { message: "launchd cannot be used as a grant boundary" }
+    }
+    for proc in process_tree {
+        if secretd.process.same_process(proc, selected) {
+            return proc.clone()
+        }
+    }
+    fail secretd.vault.VaultError { message: "Selected process is not in the verified process tree" }
+}
+
+priv fn validated_grant_seconds(seconds_opt: Option<u64>) -> u64 fails { secretd.vault.VaultError } {
+    let seconds = seconds_opt ?? secretd.grants.DEFAULT_GRANT_SECONDS
+    if seconds == 0u64 || seconds > secretd.grants.MAX_GRANT_SECONDS {
+        fail secretd.vault.VaultError {
+            message: "Grant duration must be between 1 and ${secretd.grants.MAX_GRANT_SECONDS} seconds"
+        }
+    }
+    seconds
+}
+
+priv fn mock_proc(pid: u32, executable: str) -> secretd.process.ProcessIdentity {
+    secretd.process.ProcessIdentity {
+        pid
+        ppid: if pid > 0u32 { pid - 1u32 } else { 0u32 }
+        started_at: "start-$pid"
+        executable: executable.clone()
+        command: executable.clone()
+    }
+}
+
+priv fn live_proc() -> secretd.process.ProcessIdentity needs { std.sys.Process, std.sys.Fs } {
+    let tree = secretd.process.inspect_process_tree(std.sys.Process.pid(), 1u64) catch {
+        secretd.process.ProcessError { .. } => []
+    }
+    tree[0].clone()
+}
+
+priv fn sample_aws_config() -> secretd.aws.AwsConfiguration {
+    secretd.aws.AwsConfiguration {
+        start_url: "https://example.awsapps.com/start"
+        sso_region: "ca-central-1"
+        targets: [secretd.aws.AwsTarget {
+            profile: "prod"
+            account_id: "123456789012"
+            read_only_role: "ReadOnly"
+            admin_role: "Administrator"
+            r#region: "ca-central-1"
+        }]
+    }
+}
+
+test "aws role is chosen by approval and pinned to the process" {
+    provide { std.sys.Host, secretd.tray.TraySys } {
+        let dir = std.r#test.TempDir.with_prefix("secretd-ctrl-1-") catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let c = Controller.new(std.path.join(dir.path(), "vault.json"))
+        c.create_vault("correct horse") catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        c.save_aws_configuration(sample_aws_config()) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        let terraform = live_proc()
+        let outcome = c.begin_aws_request("prod", [terraform.clone()], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        let .Pending { id } = outcome else { assert false; return }
+        c.respond_aws(id, .Some(.ReadOnly), .None, .None) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        assert c.take_aws_resolution(id) == .Some(.Approved { level: .ReadOnly })
+
+        let snap = c.snapshot()
+        assert snap.aws_grants.len() == 1u64
+        assert snap.aws_grants[0].profile == "prod"
+        assert snap.aws_grants[0].level == .ReadOnly
+        let grant_id = snap.aws_grants[0].id.clone()
+        let orig_exp = snap.aws_grants[0].expires_at
+        c.extend_aws_grant(grant_id)
+        assert c.snapshot().aws_grants[0].expires_at == orig_exp + secretd.grants.GRANT_EXTENSION_SECONDS * 1_000u64
+
+        let second = c.begin_aws_request("prod", [terraform.clone()], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        assert second == .Immediate { level: .ReadOnly }
+
+        c.revoke_aws_grant(grant_id)
+        assert c.snapshot().aws_grants.is_empty()
+        let third = c.begin_aws_request("prod", [terraform], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        assert third is .Pending { .. }
+    }
+}
+
+test "aws denial is audited and suppresses the same process lineage" {
+    provide { std.sys.Host, secretd.tray.TraySys } {
+        let dir = std.r#test.TempDir.with_prefix("secretd-ctrl-2-") catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let c = Controller.new(std.path.join(dir.path(), "vault.json"))
+        c.create_vault("correct horse") catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        c.save_aws_configuration(sample_aws_config()) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        let ancestor = live_proc()
+        let first_req = mock_proc(20u32, "/usr/local/bin/aws")
+        let .Pending { id } = (c.begin_aws_request("prod", [first_req, ancestor.clone()], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }) else {
+            assert false
+            return
+        }
+        c.respond_aws(id, .None, .Some(ancestor.clone()), .None) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        assert c.take_aws_resolution(id) == .Some(.Denied)
+
+        let snap = c.snapshot()
+        assert snap.audit.len() == 1u64
+        assert snap.audit[0].action == .Denied
+        assert snap.aws_denials.len() == 1u64
+        let denial_id = snap.aws_denials[0].id.clone()
+
+        let blocked = c.begin_aws_request("prod", [mock_proc(21u32, "/usr/local/bin/aws"), ancestor.clone()], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        assert blocked == .Denied
+
+        c.revoke_aws_denial(denial_id)
+        assert c.snapshot().aws_denials.is_empty()
+        let unblocked = c.begin_aws_request("prod", [mock_proc(24u32, "/usr/local/bin/aws"), ancestor], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        assert unblocked is .Pending { .. }
+    }
+}
+
+test "aws parent decisions resolve pending child requests within scope" {
+    provide { std.sys.Host, secretd.tray.TraySys } {
+        let dir = std.r#test.TempDir.with_prefix("secretd-ctrl-3-") catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let c = Controller.new(std.path.join(dir.path(), "vault.json"))
+        c.create_vault("correct horse") catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        c.save_aws_configuration(sample_aws_config()) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        let parent = live_proc()
+        let .Pending { id: id1 } = (c.begin_aws_request("prod", [mock_proc(20u32, "/usr/local/bin/tool"), parent.clone()], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }) else { assert false; return }
+        let .Pending { id: id2 } = (c.begin_aws_request("prod", [mock_proc(21u32, "/usr/local/bin/tool"), parent.clone()], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }) else { assert false; return }
+        c.respond_aws(id1, .Some(.Admin), .Some(parent), .None) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        assert c.take_aws_resolution(id1) == .Some(.Approved { level: .Admin })
+        assert c.take_aws_resolution(id2) == .Some(.Approved { level: .Admin })
+        assert c.snapshot().pending_aws.is_empty()
+    }
+}
+
+test "aws grant level can switch without changing scope or expiration" {
+    provide { std.sys.Host, secretd.tray.TraySys } {
+        let dir = std.r#test.TempDir.with_prefix("secretd-ctrl-4-") catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let c = Controller.new(std.path.join(dir.path(), "vault.json"))
+        c.create_vault("correct horse") catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        c.save_aws_configuration(sample_aws_config()) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        let ancestor = live_proc()
+        let child = mock_proc(20u32, "/usr/local/bin/terraform")
+        let .Pending { id } = (c.begin_aws_request("prod", [child.clone(), ancestor.clone()], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }) else { assert false; return }
+        c.respond_aws(id, .Some(.ReadOnly), .Some(ancestor.clone()), .None) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        let orig = c.snapshot().aws_grants[0].clone()
+        c.set_aws_grant_level(orig.id, .Admin) catch { secretd.vault.VaultError { .. } => { assert false; return } }
+        let snap = c.snapshot()
+        assert snap.aws_grants[0].level == .Admin
+        assert snap.aws_grants[0].expires_at == orig.expires_at
+        assert snap.audit[0].action == .AwsAccessChanged { level: .Admin }
+    }
+}
+
+test "aws block rejects launchd and processes outside verified tree" {
+    provide { std.sys.Host, secretd.tray.TraySys } {
+        let dir = std.r#test.TempDir.with_prefix("secretd-ctrl-5-") catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let c = Controller.new(std.path.join(dir.path(), "vault.json"))
+        let launchd = mock_proc(1u32, "/sbin/launchd")
+        let .Pending { id } = (c.begin_aws_request("prod", [mock_proc(20u32, "/usr/local/bin/tool"), launchd.clone()], true) catch { secretd.vault.VaultError { .. } => { assert false; return } }) else { assert false; return }
+        let ok1 = try { c.respond_aws(id, .None, .Some(launchd), .None)?; true } catch { secretd.vault.VaultError { .. } => false }
+        let ok2 = try { c.respond_aws(id, .None, .Some(mock_proc(99u32, "/usr/local/bin/other")), .None)?; true } catch { secretd.vault.VaultError { .. } => false }
+        assert !ok1
+        assert !ok2
+        assert c.snapshot().aws_denials.is_empty()
+    }
+}

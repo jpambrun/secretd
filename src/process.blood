@@ -1,0 +1,394 @@
+namespace secretd.process
+
+@derive(Eq, Show)
+pub struct ProcessError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ProcessIdentity {
+    pub pid: u32
+    pub ppid: u32
+    pub started_at: str
+    pub executable: str
+    pub command: str
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed {} => s.clone() }
+}
+
+priv fn last_path_segment(s: str) -> str {
+    let normalized = s.replace("\\", "/")
+    let parts = normalized.split("/")
+    if parts.is_empty() {
+        return normalized
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn first_whitespace_token(s: str) -> str {
+    let trimmed = s.trim()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            return trimmed[0..i].clone()
+        }
+        i += 1
+    }
+    trimmed
+}
+
+pub fn same_process(left: ProcessIdentity, right: ProcessIdentity) -> bool {
+    left.pid == right.pid
+        && left.started_at == right.started_at
+        && left.executable == right.executable
+}
+
+pub fn is_launchd_process(process: ProcessIdentity) -> bool {
+    let exe = ascii_lower(last_path_segment(process.executable))
+    let invoked = ascii_lower(last_path_segment(first_whitespace_token(process.command)))
+    exe == "launchd" || invoked == "launchd"
+}
+
+pub fn is_secretd_client_process(process: ProcessIdentity) -> bool {
+    let command = ascii_lower(process.command.trim().replace("\\", "/"))
+    let exe = ascii_lower(last_path_segment(process.executable))
+    let invoked = last_path_segment(first_whitespace_token(command))
+    if exe == "secretd" || invoked == "secretd" {
+        return true
+    }
+    exe == "deno"
+        && (command.contains("deno task cli") || command.contains("src/cli/main.ts"))
+}
+
+pub fn omit_secretd_client_processes(tree: [ProcessIdentity]) -> Vec<ProcessIdentity> {
+    let i: u64 = 0
+    while i < tree.len && is_secretd_client_process(tree[i]) {
+        i += 1
+    }
+    let out: Vec<ProcessIdentity> = []
+    while i < tree.len {
+        out.push(tree[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn inspect_process_tree(pid: u32, limit: u64) -> Vec<ProcessIdentity> needs { std.sys.Process, std.sys.Fs } fails { ProcessError } {
+    if pid == 0u32 {
+        fail ProcessError { message: "Invalid process ID" }
+    }
+    let result: Vec<ProcessIdentity> = []
+    let visited = Set.new<u32>()
+    let current = pid
+    while current > 0u32 && result.len() < limit && visited.insert(current) {
+        let .Some(identity) = inspect_process(current)? else {
+            break
+        }
+        let parent = identity.ppid
+        result.push(move identity)
+        if parent == 0u32 || parent == current {
+            break
+        }
+        current = parent
+    }
+    result
+}
+
+pub fn process_is_alive(process: ProcessIdentity) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let found = try {
+        inspect_process(process.pid)?
+    } catch {
+        ProcessError { .. } => Option<ProcessIdentity>.None
+    }
+    match found {
+        .Some(current) => same_process(current, process)
+        .None => false
+    }
+}
+
+pub fn verify_connection_owner(pid: u32, fd: std.os.Fd) -> bool needs { secretd.tray.TraySys, std.sys.Process, std.sys.Fs } {
+    let .Some((local_port, peer_port)) = secretd.tray.socket_ports(fd) else {
+        return false
+    }
+    verify_connection_tuple(pid, peer_port, local_port)
+}
+
+priv fn inspect_process(pid: u32) -> Option<ProcessIdentity> needs { std.sys.Process, std.sys.Fs } fails { ProcessError } {
+    match std.os.target() {
+        .MacOs => inspect_process_macos(pid)?
+        .Linux => inspect_process_linux(pid)
+        _ => .None
+    }
+}
+
+priv fn ps_field(pid: u32, field: str) -> Option<str> needs { std.sys.Process } fails { ProcessError } {
+    let cmd = std.sys.Command {
+        program: "/bin/ps"
+        args: ["-p", "$pid", "-o", field.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 5_000_000_000u64
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail ProcessError { message: "Could not inspect process via ps" }
+    }
+    match output.status {
+        .Code { code } if code == 0u8 => .Some(output.stdout)
+        _ => .None
+    }
+}
+
+priv fn inspect_process_macos(pid: u32) -> Option<ProcessIdentity> needs { std.sys.Process } fails { ProcessError } {
+    let .Some(ppid_text) = ps_field(pid, "ppid=")? else { return .None }
+    let .Some(started_at) = ps_field(pid, "lstart=")? else { return .None }
+    let .Some(executable) = ps_field(pid, "comm=")? else { return .None }
+    let .Some(command) = ps_field(pid, "command=")? else { return .None }
+    let ppid_u64 = try {
+        std.num.parse_u64(ppid_text.trim())?
+    } catch {
+        std.Malformed {} | std.Overflow {} => return .None
+    }
+    if ppid_u64 > 4_294_967_295u64 {
+        return .None
+    }
+    .Some(ProcessIdentity {
+        pid
+        ppid: ppid_u64.to_u32()
+        started_at: started_at.trim()
+        executable: executable.trim()
+        command: command.trim()
+    })
+}
+
+priv fn split_ascii_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() {
+            let b = s.byte(i)
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+                break
+            }
+            i += 1
+        }
+        let start = i
+        while i < s.len() {
+            let b = s.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                break
+            }
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn inspect_process_linux(pid: u32) -> Option<ProcessIdentity> needs { std.sys.Fs } {
+    let stat = try {
+        std.sys.Fs.read_text("/proc/$pid/stat")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed {} => return .None
+    }
+    let closing: Option<u64> = .None
+    let idx = stat.len()
+    while idx > 0 {
+        idx -= 1
+        if stat.byte(idx) == ')' {
+            closing = .Some(idx)
+            break
+        }
+    }
+    let .Some(close_pos) = closing else { return .None }
+    let rest = stat[close_pos + 1..stat.len()].clone()
+    let fields = split_ascii_whitespace(rest)
+    if fields.len() < 20 {
+        return .None
+    }
+    let ppid_u64 = try {
+        std.num.parse_u64(fields[1])?
+    } catch {
+        std.Malformed {} | std.Overflow {} => return .None
+    }
+    if ppid_u64 > 4_294_967_295u64 {
+        return .None
+    }
+    let executable = try {
+        std.sys.Fs.read_link("/proc/$pid/exe")?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let command = try {
+        let raw = std.sys.Fs.read("/proc/$pid/cmdline")?
+        let buf = std.bytes.Bytes.with_capacity(raw.len())
+        for b in raw {
+            if b == 0u8 {
+                buf.push_byte(' ')
+            } else {
+                buf.push_byte(b)
+            }
+        }
+        let s = buf.to_str() catch { std.Malformed {} => executable.clone() }
+        let trimmed = s.trim()
+        if trimmed.is_empty() { executable.clone() } else { trimmed }
+    } catch {
+        std.sys.IoError { .. } => executable.clone()
+    }
+    .Some(ProcessIdentity {
+        pid
+        ppid: ppid_u64.to_u32()
+        started_at: fields[19].clone()
+        executable: executable.clone()
+        command: command.clone()
+    })
+}
+
+priv fn verify_connection_tuple(pid: u32, client_port: u16, server_port: u16) -> bool needs { std.sys.Process, std.sys.Fs } {
+    match std.os.target() {
+        .MacOs => verify_connection_macos(pid, client_port, server_port)
+        .Linux => verify_connection_linux(pid, client_port, server_port)
+        _ => false
+    }
+}
+
+priv fn verify_connection_macos(pid: u32, client_port: u16, server_port: u16) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "/usr/sbin/lsof"
+        args: ["-nP", "-a", "-p", "$pid", "-iTCP", "-sTCP:ESTABLISHED", "-Fn"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 5_000_000_000u64
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(output.status is .Code { code: 0u8 }) {
+        return false
+    }
+    let expected = "127.0.0.1:$client_port->127.0.0.1:$server_port"
+    let lines = output.stdout.lines()
+    for line in lines {
+        if line.starts_with("n") && line.contains(expected) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hex4_upper(n: u16) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_byte(digits.byte(((n >> 12u16) & 0xFu16).to_u64()))
+    out.push_byte(digits.byte(((n >> 8u16) & 0xFu16).to_u64()))
+    out.push_byte(digits.byte(((n >> 4u16) & 0xFu16).to_u64()))
+    out.push_byte(digits.byte((n & 0xFu16).to_u64()))
+    out.to_str() catch { std.Malformed {} => "0000" }
+}
+
+priv fn verify_connection_linux(pid: u32, client_port: u16, server_port: u16) -> bool needs { std.sys.Fs } {
+    let table = try {
+        std.sys.Fs.read_text("/proc/net/tcp")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed {} => return false
+    }
+    let expected_local = "0100007F:${hex4_upper(client_port)}"
+    let expected_remote = "0100007F:${hex4_upper(server_port)}"
+    let inode: Option<str> = .None
+    let lines = table.lines()
+    let i: u64 = 1
+    while i < lines.len() {
+        let fields = split_ascii_whitespace(lines[i])
+        if fields.len() >= 10
+            && fields[1] == expected_local
+            && fields[2] == expected_remote
+            && fields[3] == "01"
+        {
+            inode = .Some(fields[9].clone())
+            break
+        }
+        i += 1
+    }
+    let .Some(target_inode) = inode else { return false }
+    let expected_link = "socket:[$target_inode]"
+    let fd_dir = "/proc/$pid/fd"
+    let entries = try {
+        std.sys.Fs.list(fd_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    for entry in entries {
+        let link_path = std.path.join(fd_dir, entry.name)
+        let target: Option<str> = try {
+            .Some(std.sys.Fs.read_link(link_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if target is .Some(t) && t == expected_link {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_process(pid: u32, executable: str, command: str) -> ProcessIdentity {
+    ProcessIdentity {
+        pid
+        ppid: if pid > 0u32 { pid - 1u32 } else { 0u32 }
+        started_at: "$pid"
+        executable: executable.clone()
+        command: command.clone()
+    }
+}
+
+test "removes compiled and development clients" {
+    let cli = test_process(30u32, "/usr/local/bin/secretd", "secretd get service/token")
+    let deno = test_process(20u32, "/opt/bin/deno", "deno task cli get service/token")
+    let shell = test_process(10u32, "/bin/zsh", "zsh")
+    let result = omit_secretd_client_processes([cli, deno, shell.clone()])
+    assert result.len() == 1
+    assert result[0] == shell
+}
+
+test "checks the full identity of a live process" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let tree = inspect_process_tree(pid, 1) catch { ProcessError { .. } => [] }
+        assert tree.len() == 1
+        let current = tree[0].clone()
+        assert process_is_alive(current)
+        let reused = ProcessIdentity {
+            started_at: "${current.started_at}-different"
+            ..current
+        }
+        assert !process_is_alive(reused)
+    }
+}
+
+test "identifies launchd by executable" {
+    assert is_launchd_process(test_process(1u32, "/sbin/launchd", "/sbin/launchd"))
+    assert is_launchd_process(test_process(99u32, "/sbin/launchd", "/sbin/launchd"))
+    assert !is_launchd_process(test_process(20u32, "/bin/zsh", "-zsh"))
+    assert !is_launchd_process(test_process(1u32, "/sbin/init", "/sbin/init"))
+}

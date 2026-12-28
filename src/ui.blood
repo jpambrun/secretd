@@ -1,0 +1,3796 @@
+namespace secretd.ui
+
+priv const SHELL_HEX: u32 = 0xf3f4f7u32
+priv const WHITE_HEX: u32 = 0xffffffu32
+priv const GROUP_BG_HEX: u32 = 0xfcfcfdu32
+priv const SUBTLE_BG_HEX: u32 = 0xf5f6f9u32
+priv const INK_HEX: u32 = 0x18181bu32
+priv const SECONDARY_INK_HEX: u32 = 0x52525bu32
+priv const MUTED_HEX: u32 = 0x71717au32
+priv const SUBTLE_HEX: u32 = 0x8b8d98u32
+priv const BORDER_HEX: u32 = 0xe4e6ecu32
+priv const DIVIDER_HEX: u32 = 0xeeeff3u32
+priv const CTRL_BORDER_HEX: u32 = 0xd6d9e0u32
+priv const CTRL_BORDER_HOVER_HEX: u32 = 0xb8bcc7u32
+priv const ACCENT_HEX: u32 = 0x4f46e5u32
+priv const ACCENT_HOVER_HEX: u32 = 0x4338cau32
+priv const ACCENT_PRESSED_HEX: u32 = 0x3730a3u32
+priv const GREEN_HEX: u32 = 0x16a34au32
+priv const GREEN_SOFT_HEX: u32 = 0xecfdf3u32
+priv const AMBER_HEX: u32 = 0xd97706u32
+priv const AMBER_SOFT_HEX: u32 = 0xfffbebu32
+priv const RED_HEX: u32 = 0xdc2626u32
+priv const RED_HOVER_HEX: u32 = 0xb91c1cu32
+priv const RED_PRESSED_HEX: u32 = 0x991b1bu32
+priv const RED_SOFT_HEX: u32 = 0xfef2f2u32
+
+pub const MAIN_WINDOW_W: f32 = 960.0
+pub const MAIN_WINDOW_H: f32 = 660.0
+pub const REQUEST_WINDOW_W: f32 = 580.0
+pub const REQUEST_WINDOW_H: f32 = 480.0
+priv const SIDEBAR_W: f32 = 216.0
+
+@derive(Copy, Eq, Show)
+pub enum WinId {
+    Main
+    Request
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    Secrets
+    Aws
+    Grants
+    Activity
+}
+
+@derive(Eq, Show)
+pub enum Modal {
+    None
+    Secret { pub original_name: Option<str> }
+    Password
+    AwsConnection
+    AwsAliases
+    Delete { pub name: str }
+}
+
+@derive(Eq, Show)
+pub struct AwsAliasDraft {
+    pub account_id: str
+    pub account_name: str
+    pub email_address: str
+    pub roles: Vec<str>
+    pub profile: str
+    pub read_only_role: str
+    pub admin_role: str
+    pub r#region: str
+}
+
+@derive(Eq, Show)
+pub struct ToastState {
+    pub message: str
+    pub danger: bool
+    pub expires_at_ms: u64
+}
+
+pub struct PasswordField {
+    pub real: ui.TextField = ui.TextField {}
+    pub masked: ui.TextField = ui.TextField {}
+    pub revealed: bool = false
+}
+
+priv const BULLET_STR: str = "•"
+priv const BULLET_BYTES: u64 = 3u64
+
+priv fn mask_bullets(s: str) -> str {
+    let out = ""
+    for _c in s.chars() {
+        out.push(BULLET_STR)
+    }
+    out
+}
+
+priv fn char_count_before_byte(s: str, byte_pos: u64) -> u64 {
+    let limit = if byte_pos < s.len() { byte_pos } else { s.len() }
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < limit {
+        let dec = std.text.decode_char(s, at)
+        if dec.len == 0u64 {
+            break
+        }
+        at += dec.len
+        count += 1u64
+    }
+    count
+}
+
+priv fn byte_offset_for_char(s: str, char_idx: u64) -> u64 {
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while count < char_idx && at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        if dec.len == 0u64 {
+            break
+        }
+        at += dec.len
+        count += 1u64
+    }
+    at
+}
+
+pub fn PasswordField.new() -> PasswordField {
+    PasswordField {}
+}
+
+pub fn PasswordField.text(pf: PasswordField) -> str {
+    pf.real.value.clone()
+}
+
+pub fn PasswordField.clear(mut pf: PasswordField) {
+    pf.real.set("")
+    pf.masked.set("")
+    pf.revealed = false
+}
+
+priv fn PasswordField.sync_masked_selection(mut pf: PasswordField) {
+    let m_anchor = char_count_before_byte(pf.real.value, pf.real.selection.anchor) * BULLET_BYTES
+    let m_caret = char_count_before_byte(pf.real.value, pf.real.selection.caret) * BULLET_BYTES
+    pf.masked.select(m_anchor, m_caret)
+}
+
+priv fn PasswordField.sync_masked_full(mut pf: PasswordField) {
+    pf.masked.set(mask_bullets(pf.real.value))
+    pf.sync_masked_selection()
+}
+
+pub fn PasswordField.toggle_revealed(mut pf: PasswordField) {
+    pf.revealed = !pf.revealed
+    if !pf.revealed {
+        pf.sync_masked_full()
+    }
+}
+
+pub fn PasswordField.apply_change(mut pf: PasswordField, change: ui.FieldChange) {
+    if pf.revealed {
+        let _ = pf.real.apply_change(change)
+        return
+    }
+    if change.basis is .Some(rev) && rev != pf.masked.rev {
+        return
+    }
+    let anchor = byte_offset_for_char(pf.real.value, change.selection.anchor / BULLET_BYTES)
+    let caret = byte_offset_for_char(pf.real.value, change.selection.caret / BULLET_BYTES)
+    if change.operation is .Select {
+        pf.real.select(anchor, caret)
+        pf.sync_masked_selection()
+        return
+    }
+    if change.operation is .Cut && anchor == caret {
+        return
+    }
+    let mapped_op: ui.FieldOperation = if change.operation is .Cut { .Backspace } else { change.operation }
+    let mapped_text: str = if change.operation is .Cut { "" } else { change.text.clone() }
+    let _ = pf.real.apply_change(ui.FieldChange {
+        operation: mapped_op
+        selection: ui.FieldSelection { anchor, caret }
+        text: mapped_text
+        time_ns: change.time_ns
+        basis: .None
+    })
+    pf.sync_masked_full()
+}
+
+pub enum Msg {
+    Noop
+    Tick
+    Wake
+    QuitApp
+    CloseMain
+    CloseRequest
+    SwitchTab { pub tab: Tab }
+    FocusField { pub id: ui.Id }
+    AuthPasswordChanged { pub change: ui.FieldChange }
+    ToggleAuthPasswordReveal
+    AuthConfirmChanged { pub change: ui.FieldChange }
+    ToggleAuthConfirmReveal
+    SubmitAuth
+    LockVault
+    SearchChanged { pub value: str }
+    OpenNewSecret
+    OpenEditSecret { pub name: str }
+    SecretNameChanged { pub value: str }
+    SecretValueChanged { pub value: str }
+    SaveSecret
+    ToggleReveal { pub name: str }
+    OpenDeleteSecret { pub name: str }
+    ConfirmDeleteSecret { pub name: str }
+    OpenPasswordModal
+    NewPasswordChanged { pub change: ui.FieldChange }
+    ToggleNewPasswordReveal
+    ConfirmPasswordChanged { pub change: ui.FieldChange }
+    ToggleConfirmPasswordReveal
+    SavePassword
+    OpenAwsConnection
+    AwsStartUrlChanged { pub value: str }
+    AwsRegionChanged { pub value: str }
+    SaveAwsConnection
+    RefreshAws
+    OpenAwsLoginUrl { pub url: str }
+    OpenAwsAliases
+    AwsAliasProfileChanged { pub index: u64, pub value: str }
+    AwsAliasReadRoleChanged { pub index: u64, pub value: str }
+    AwsAliasAdminRoleChanged { pub index: u64, pub value: str }
+    SaveAwsAliases
+    CloseModal
+    ExtendGrant { pub id: str, pub is_aws: bool }
+    RevokeGrant { pub id: str, pub is_aws: bool }
+    SwitchAwsGrantLevel { pub id: str, pub level: secretd.aws.AwsAccessLevel }
+    UnblockAwsDenial { pub id: str }
+    SelectGrantProcess { pub request_id: str, pub process: secretd.process.ProcessIdentity }
+    RespondSecret { pub id: str, pub decision: secretd.controller.ApprovalDecision }
+    RespondAws { pub id: str, pub level: Option<secretd.aws.AwsAccessLevel> }
+    OpenMainFromRequest
+    MainWindowChanged { pub w: f32, pub h: f32 }
+}
+
+pub struct UiState {
+    pub main_open: bool
+    pub raise_main: bool = false
+    pub main_size: ui.app.Size = ui.app.Size { w: MAIN_WINDOW_W, h: MAIN_WINDOW_H }
+    pub wake_fd: i32
+    pub tab: Tab = .Secrets
+    pub snapshot: secretd.controller.AppSnapshot
+    pub tray_status: secretd.icon.TrayStatus = .Locked
+    pub tray_synced: bool = false
+    pub last_tray_unlocked: bool = false
+    pub last_tray_pending: u32 = 0u32
+    pub last_tray_tooltip: str = ""
+    pub last_grant_prune_ms: u64 = 0u64
+    pub opened_aws_login_url: Option<str> = .None
+    pub now_ms: u64 = 0u64
+    pub auth_password: PasswordField = PasswordField.new()
+    pub auth_confirm: PasswordField = PasswordField.new()
+    pub auth_error: Option<str> = .None
+    pub search: str = ""
+    pub revealed_name: Option<str> = .None
+    pub revealed_value: str = ""
+    pub modal: Modal = .None
+    pub form_error: Option<str> = .None
+    pub secret_name: str = ""
+    pub secret_value: str = ""
+    pub new_password: PasswordField = PasswordField.new()
+    pub confirm_password: PasswordField = PasswordField.new()
+    pub aws_start_url: str = ""
+    pub aws_region: str = ""
+    pub aws_aliases: Vec<AwsAliasDraft> = []
+    pub toast: Option<ToastState> = .None
+    pub request_error: Option<str> = .None
+    pub grant_process_choices: Map<str, secretd.process.ProcessIdentity> = Map.new<str, secretd.process.ProcessIdentity>()
+}
+
+@derive(Copy, Eq)
+priv enum BtnKind {
+    Primary
+    Secondary
+    Ghost
+    Danger
+    DangerSubtle
+}
+
+@derive(Copy, Eq)
+priv enum BtnSize {
+    Sm
+    Md
+    Lg
+}
+
+priv fn is_macos() -> bool {
+    std.os.target() is .MacOs
+}
+
+priv fn c_rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+priv fn c_rgba(hex: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(hex, a)
+}
+
+priv fn font_regular(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_REGULAR, explicit_face: true }
+}
+
+priv fn font_medium(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_MEDIUM, explicit_face: true }
+}
+
+priv fn font_semibold(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+priv fn font_mono(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_MONO, explicit_face: true }
+}
+
+priv fn draw_hairline_h(mut v: ui.View<Msg>, key: str, hex: u32) {
+    let st = v.style(ui.Style { bg: .Some(c_rgb(hex)) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+    v.decorative()
+}
+
+priv fn style_group(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_rgb(GROUP_BG_HEX))
+        border: .Some(c_rgb(BORDER_HEX))
+        border_w: 1.0
+        radius: 11.0
+        clip_children: true
+    })
+}
+
+priv fn style_input(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_rgb(WHITE_HEX))
+        border: .Some(c_rgb(CTRL_BORDER_HEX))
+        hover_border: .Some(c_rgb(CTRL_BORDER_HOVER_HEX))
+        pressed_border: .Some(c_rgb(ACCENT_HEX))
+        border_w: 1.0
+        radius: 8.0
+        color: .Some(c_rgb(INK_HEX))
+        caret_ink: .Some(c_rgb(ACCENT_HEX))
+        font: font_regular(13.5)
+    })
+}
+
+priv fn draw_sf_icon(
+    mut v: ui.View<Msg>,
+    key: str,
+    symbol: str,
+    box_pt: f32,
+    pt_size: f32,
+    weight: u8,
+    color: ui.Color,
+) {
+    v.system_symbol(key, symbol, box_pt, pt_size, weight, ui.IconTint.Color { color })
+    v.decorative()
+}
+
+priv fn draw_icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    symbol: str,
+    danger: bool,
+    move msg: Msg,
+) {
+    let fg = if danger { c_rgb(RED_HEX) } else { c_rgb(MUTED_HEX) }
+    let hover_bg = if danger { c_rgb(RED_SOFT_HEX) } else { c_rgba(INK_HEX, 0.06) }
+    let pressed_bg = if danger { c_rgb(0xfee2e2u32) } else { c_rgba(INK_HEX, 0.11) }
+    let side: f32 = 28.0
+    let icon_box: f32 = 14.0
+    let inset = (side - icon_box) * 0.5
+    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(hover_bg)
+            pressed_bg: .Some(pressed_bg)
+            radius: 7.0
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        let overlay_st = v.style(ui.Style { pad: ui.Insets.all(inset) })
+        v.col("overlay", ui.Box { style: overlay_st, h: .Fill }) { mut v =>
+            v.decorative()
+            draw_sf_icon(mut v, "icon", symbol, icon_box, 12.5, ui.FACE_MEDIUM, fg)
+        }
+    }
+}
+
+priv fn draw_icon_btn_outlined(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    symbol: str,
+    side: f32,
+    move msg: Msg,
+) {
+    let icon_box: f32 = 16.0
+    let inset = (side - icon_box) * 0.5
+    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(c_rgb(WHITE_HEX))
+            hover_bg: .Some(c_rgb(SUBTLE_BG_HEX))
+            pressed_bg: .Some(c_rgb(0xebedf2u32))
+            border: .Some(c_rgb(CTRL_BORDER_HEX))
+            hover_border: .Some(c_rgb(CTRL_BORDER_HOVER_HEX))
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.zero()
+            shadow_blur: 2.0
+            shadow_dy: 1.0
+            shadow_alpha: 0.04
+            focus_for: action_id
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        let overlay_st = v.style(ui.Style { pad: ui.Insets.all(inset) })
+        v.col("overlay", ui.Box { style: overlay_st, h: .Fill }) { mut v =>
+            v.decorative()
+            draw_sf_icon(mut v, "icon", symbol, icon_box, 13.5, ui.FACE_REGULAR, c_rgb(SECONDARY_INK_HEX))
+        }
+    }
+}
+
+priv fn draw_app_emblem(mut v: ui.View<Msg>, key: str, size: f32) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(c_rgb(0x1c1c22u32))
+        border: .Some(c_rgba(WHITE_HEX, 0.08))
+        border_w: 1.0
+        radius: size * 0.27
+        shadow_blur: 6.0
+        shadow_dy: 2.0
+        shadow_alpha: 0.16
+    })
+    let icon_pt = size * 0.56
+    v.row(key, ui.Box {
+        w: .Fixed { pt: size }
+        h: .Fixed { pt: size }
+        align: .Center
+        justify: .Center
+        style: box_st
+    }) { mut v =>
+        draw_sf_icon(mut v, "shield", "lock.shield.fill", icon_pt, icon_pt * 0.92, ui.FACE_MEDIUM, c_rgb(WHITE_HEX))
+    }
+}
+
+priv fn draw_group_label(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style {
+        color: .Some(c_rgb(MUTED_HEX))
+        font: font_medium(12.5)
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    })
+    v.text(key, text, st)
+}
+
+priv fn draw_kbd(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style {
+        color: .Some(c_rgb(SUBTLE_HEX))
+        font: font_medium(11.5)
+    })
+    v.text(key, text, st)
+    v.decorative()
+}
+
+priv fn draw_pill(mut v: ui.View<Msg>, key: str, text: str, fg_hex: u32, bg_hex: u32) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(c_rgb(bg_hex))
+        radius: 999.0
+        pad: ui.Insets.xy(8.0, 2.5)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(c_rgb(fg_hex))
+        font: font_semibold(11.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }) { mut v =>
+        v.text("t", text, txt_st)
+    }
+}
+
+priv fn draw_status_pill(mut v: ui.View<Msg>, key: str, text: str, fg_hex: u32, bg_hex: u32) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(c_rgb(bg_hex))
+        radius: 999.0
+        pad: ui.Insets.xy(9.0, 3.5)
+    })
+    let dot_st = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(c_rgb(fg_hex))
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(c_rgb(fg_hex))
+        font: font_semibold(11.5)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: box_st }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+        v.decorative()
+        v.text("t", text, txt_st)
+    }
+}
+
+priv fn draw_code_chip(mut v: ui.View<Msg>, key: str, text: str) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(c_rgb(SUBTLE_BG_HEX))
+        border: .Some(c_rgb(BORDER_HEX))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(7.0, 2.5)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(c_rgb(INK_HEX))
+        font: font_mono(12.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }) { mut v =>
+        v.text("t", text, txt_st)
+    }
+}
+
+priv fn draw_error_banner(mut v: ui.View<Msg>, key: str, message: str) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(c_rgb(RED_SOFT_HEX))
+        border: .Some(c_rgba(RED_HEX, 0.22))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(c_rgb(RED_HEX))
+        font: font_regular(12.5)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: box_st }) { mut v =>
+        draw_sf_icon(mut v, "ico", "exclamationmark.triangle.fill", 15.0, 13.5, ui.FACE_MEDIUM, c_rgb(RED_HEX))
+        v.text("msg", message, txt_st)
+    }
+}
+
+priv struct EmptyCopy {
+    symbol: str
+    title: str
+    detail: str
+}
+
+priv fn draw_empty_state(
+    mut v: ui.View<Msg>,
+    key: str,
+    copy: EmptyCopy,
+) {
+    let st = style_group(mut v)
+    let t_st = v.style(ui.Style {
+        color: .Some(c_rgb(INK_HEX))
+        font: ui.Font.aligned(14.5, ui.FACE_SEMIBOLD, .Center)
+    })
+    let d_st = v.style(ui.Style {
+        color: .Some(c_rgb(MUTED_HEX))
+        font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(24.0, 36.0), style: st }) { mut v =>
+        draw_sf_icon(mut v, "sym", copy.symbol, 30.0, 26.0, ui.FACE_REGULAR, c_rgb(SUBTLE_HEX))
+        v.text_box("title", copy.title, .Fill, .Hug, t_st)
+        v.text_box("detail", copy.detail, .Fill, .Hug, d_st)
+    }
+}
+
+priv fn draw_labeled_field(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    send: |move str| -> Msg,
+) {
+    let lbl_st = v.style(ui.Style { color: .Some(c_rgb(SECONDARY_INK_HEX)), font: font_medium(12.0) })
+    let inp_st = style_input(mut v)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.field("inp", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: inp_st }, send)
+    }
+}
+
+priv fn draw_labeled_field_submit(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    move submit_msg: Msg,
+    send: |move str| -> Msg,
+) {
+    let lbl_st = v.style(ui.Style { color: .Some(c_rgb(SECONDARY_INK_HEX)), font: font_medium(12.0) })
+    let inp_st = style_input(mut v)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.field("inp", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: inp_st }, send)
+        v.on_key(.Enter, ui.Mods {}, move submit_msg)
+    }
+}
+
+priv fn draw_password_field(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    pf: PasswordField,
+    move toggle_msg: Msg,
+    move submit_msg: Msg,
+    send: |move ui.FieldChange| -> Msg,
+) {
+    let lbl_st = v.style(ui.Style { color: .Some(c_rgb(SECONDARY_INK_HEX)), font: font_medium(12.0) })
+    let inp_st = style_input(mut v)
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: inp_st }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if pf.revealed {
+                v.text_field("inp", label, pf.real, spec, send)
+            } else {
+                v.text_field("inp", label, pf.masked, spec, send)
+            }
+            v.on_key(.Enter, ui.Mods {}, move submit_msg)
+            if !pf.revealed {
+                v.on_key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Noop)
+                v.on_key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Noop)
+                v.on_key(.Char { ch: 'c' }, ui.Mods { ctrl: true }, .Noop)
+                v.on_key(.Char { ch: 'x' }, ui.Mods { ctrl: true }, .Noop)
+            }
+            draw_icon_btn_outlined(
+                mut v,
+                "toggle",
+                if pf.revealed { "Hide password" } else { "Show password" },
+                if pf.revealed { "eye.slash" } else { "eye" },
+                36.0,
+                move toggle_msg,
+            )
+        }
+    }
+}
+
+priv fn draw_modal_header(mut v: ui.View<Msg>, title: str, subtitle: Option<str>) {
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_semibold(16.5) })
+    let sub_st = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(12.5) })
+    v.col("m_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("m_top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            v.text("t", title, title_st)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            draw_icon_btn(mut v, "modal_close", "Close", "xmark", false, .CloseModal)
+        }
+        if subtitle is .Some(sub) {
+            v.text("d", sub, sub_st)
+        }
+    }
+}
+
+priv fn draw_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    kind: BtnKind,
+    size: BtnSize,
+    fill: bool,
+    disabled: bool,
+    move msg: Msg,
+) {
+    let (bg, hover_bg, pressed_bg, fg, border, hover_border, border_w, sh_blur, sh_dy, sh_alpha): (ui.Color, ui.Color, ui.Color, ui.Color, ui.Color, ui.Color, f32, f32, f32, f32) = match kind {
+        .Primary => (
+            c_rgb(ACCENT_HEX),
+            c_rgb(ACCENT_HOVER_HEX),
+            c_rgb(ACCENT_PRESSED_HEX),
+            c_rgb(WHITE_HEX),
+            ui.Color.clear(),
+            ui.Color.clear(),
+            0.0,
+            4.0,
+            1.0,
+            0.14,
+        )
+        .Secondary => (
+            c_rgb(WHITE_HEX),
+            c_rgb(SUBTLE_BG_HEX),
+            c_rgb(0xebedf2u32),
+            c_rgb(INK_HEX),
+            c_rgb(CTRL_BORDER_HEX),
+            c_rgb(CTRL_BORDER_HOVER_HEX),
+            1.0,
+            2.0,
+            1.0,
+            0.04,
+        )
+        .Ghost => (
+            ui.Color.clear(),
+            c_rgba(INK_HEX, 0.055),
+            c_rgba(INK_HEX, 0.10),
+            c_rgb(SECONDARY_INK_HEX),
+            ui.Color.clear(),
+            ui.Color.clear(),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        )
+        .Danger => (
+            c_rgb(RED_HEX),
+            c_rgb(RED_HOVER_HEX),
+            c_rgb(RED_PRESSED_HEX),
+            c_rgb(WHITE_HEX),
+            ui.Color.clear(),
+            ui.Color.clear(),
+            0.0,
+            4.0,
+            1.0,
+            0.14,
+        )
+        .DangerSubtle => (
+            c_rgb(WHITE_HEX),
+            c_rgb(RED_SOFT_HEX),
+            c_rgb(0xfee2e2u32),
+            c_rgb(RED_HEX),
+            c_rgba(RED_HEX, 0.35),
+            c_rgb(RED_HEX),
+            1.0,
+            2.0,
+            1.0,
+            0.03,
+        )
+    }
+    let (h, font_pt, pad, radius): (f32, f32, ui.Insets, f32) = match size {
+        .Sm => (28.0, 12.5, ui.Insets.xy(11.0, 5.0), 7.0)
+        .Md => (34.0, 13.0, ui.Insets.xy(14.0, 7.0), 8.0)
+        .Lg => (38.0, 13.5, ui.Insets.xy(16.0, 8.0), 8.5)
+    }
+    let w: ui.Sizing = if fill { .Fill } else { .Hug }
+    let font = ui.Font.aligned(font_pt, ui.FACE_MEDIUM, .Center)
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            bg: .Some(bg)
+            border_w
+            border: .Some(border)
+            radius
+            pad
+            opacity: 0.45
+        })
+        v.row(key, ui.Box { style: st, w, h: .Fixed { pt: h }, align: .Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            let label_st = v.style(ui.Style { font, color: .Some(fg) })
+            v.text_box("label", label, w, .Hug, label_st)
+        }
+        return
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(pressed_bg)
+        color: .Some(fg)
+        border_w
+        border: .Some(border)
+        hover_border: .Some(hover_border)
+        radius
+        pad
+        shadow_blur: sh_blur
+        shadow_dy: sh_dy
+        shadow_alpha: sh_alpha
+        focus_for: id
+    })
+    v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
+}
+
+priv fn draw_sidebar_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    symbol: str,
+    label: str,
+    selected: bool,
+    count: u64,
+    show_green_dot: bool,
+    move msg: Msg,
+) {
+    let owner = v.scope_id().child(key)
+    let row_st = if selected {
+        v.style(ui.Style {
+            bg: .Some(c_rgba(ACCENT_HEX, 0.10))
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 0.0)
+            focus_for: owner
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(c_rgba(INK_HEX, 0.045))
+            pressed_bg: .Some(c_rgba(INK_HEX, 0.08))
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 0.0)
+            focus_for: owner
+        })
+    }
+    let txt_st = if selected {
+        v.style(ui.Style {
+            color: .Some(c_rgb(INK_HEX))
+            font: font_semibold(13.5)
+        })
+    } else {
+        v.style(ui.Style {
+            color: .Some(c_rgb(SECONDARY_INK_HEX))
+            hover_color: .Some(c_rgb(INK_HEX))
+            inherit_hover: true
+            font: font_regular(13.5)
+        })
+    }
+    let icon_color = if selected { c_rgb(ACCENT_HEX) } else { c_rgb(MUTED_HEX) }
+    let icon_weight = if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 9.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        draw_sf_icon(mut v, "ico", symbol, 17.0, 14.5, icon_weight, icon_color)
+        v.text("lbl", label, txt_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if show_green_dot {
+            let dot_st = v.style(ui.Style {
+                corners: .Circle
+                bg: .Some(c_rgb(GREEN_HEX))
+            })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+            v.decorative()
+        } else if count > 0u64 {
+            let cnt_st = v.style(ui.Style {
+                color: .Some(if selected { c_rgb(ACCENT_HEX) } else { c_rgb(SUBTLE_HEX) })
+                font: font_medium(11.5)
+            })
+            let count_str = if count > 999u64 { "999+" } else { "$count" }
+            v.text("cnt", count_str, cnt_st)
+        }
+    }
+}
+
+priv fn draw_sidebar_util_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    symbol: str,
+    label: str,
+    hint: Option<str>,
+    move msg: Msg,
+) {
+    let owner = v.scope_id().child(key)
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(c_rgba(INK_HEX, 0.045))
+        pressed_bg: .Some(c_rgba(INK_HEX, 0.08))
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        focus_for: owner
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(c_rgb(SECONDARY_INK_HEX))
+        hover_color: .Some(c_rgb(INK_HEX))
+        inherit_hover: true
+        font: font_regular(13.0)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 9.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        draw_sf_icon(mut v, "ico", symbol, 16.0, 13.5, ui.FACE_REGULAR, c_rgb(MUTED_HEX))
+        v.text("lbl", label, txt_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if hint is .Some(h) {
+            draw_kbd(mut v, "kbd", h)
+        }
+    }
+}
+
+priv fn draw_sidebar(s: UiState, mut v: ui.View<Msg>) {
+    let sb_st = if is_macos() {
+        v.style(ui.Style {
+            vibrancy: true
+            pad: ui.Insets { left: 10.0, top: 52.0, right: 10.0, bottom: 12.0 }
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(c_rgb(SHELL_HEX))
+            pad: ui.Insets { left: 10.0, top: 14.0, right: 10.0, bottom: 12.0 }
+        })
+    }
+    let search_box_st = v.style(ui.Style {
+        bg: .Some(c_rgb(WHITE_HEX))
+        border: .Some(c_rgb(0xe1e3eau32))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(9.0, 0.0)
+        shadow_blur: 3.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.04
+    })
+    let bare_inp_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        border_w: 0.0
+        color: .Some(c_rgb(INK_HEX))
+        caret_ink: .Some(c_rgb(ACCENT_HEX))
+        font: font_regular(13.0)
+        pad: ui.Insets.zero()
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(c_rgba(INK_HEX, 0.07))
+    })
+    let footer_name_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_semibold(12.5) })
+    let footer_ok_st = v.style(ui.Style { color: .Some(c_rgb(GREEN_HEX)), font: font_medium(11.0) })
+    let footer_sub_st = v.style(ui.Style { color: .Some(c_rgb(SUBTLE_HEX)), font: font_regular(11.0) })
+    let dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(c_rgb(GREEN_HEX)) })
+
+    let grants_count = s.snapshot.grants.len() + s.snapshot.aws_grants.len() + s.snapshot.aws_denials.len()
+    let aws_logged_in = match s.snapshot.aws {
+        .Some(a) => a.logged_in
+        .None => false
+    }
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 4.0, style: sb_st }) { mut v =>
+        v.row("sb_search_box", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, style: search_box_st }) { mut v =>
+            draw_sf_icon(mut v, "mag", "magnifyingglass", 14.0, 12.5, ui.FACE_REGULAR, c_rgb(SUBTLE_HEX))
+            v.field(
+                "sb_search_inp",
+                "Search",
+                s.search,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: bare_inp_st },
+                { move val => Msg.SearchChanged { value: move val } },
+            )
+            if !s.search.is_empty() {
+                v.stack("clr", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 } }) { mut v =>
+                    let clr_st = v.style(ui.Style {
+                        font: ui.Font.sized(0.0, 0u8)
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(c_rgba(INK_HEX, 0.06))
+                        corners: .Circle
+                        pad: ui.Insets.zero()
+                    })
+                    v.button_box("action", "Clear search", .Fill, .Fill, clr_st, .SearchChanged { value: "" })
+                    v.col("ov", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        draw_sf_icon(mut v, "ico", "xmark.circle.fill", 14.0, 12.5, ui.FACE_REGULAR, c_rgb(SUBTLE_HEX))
+                    }
+                }
+            } else {
+                draw_kbd(mut v, "cmd_k", "⌘K")
+            }
+        }
+        v.spacer("sb_top_gap", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+        draw_sidebar_item(
+            mut v,
+            "nav_secrets",
+            if s.tab is .Secrets { "key.fill" } else { "key" },
+            "Credentials",
+            s.tab is .Secrets,
+            s.snapshot.secrets.len(),
+            false,
+            .SwitchTab { tab: .Secrets },
+        )
+        draw_sidebar_item(
+            mut v,
+            "nav_aws",
+            if s.tab is .Aws { "cloud.fill" } else { "cloud" },
+            "AWS SSO",
+            s.tab is .Aws,
+            0u64,
+            aws_logged_in,
+            .SwitchTab { tab: .Aws },
+        )
+        draw_sidebar_item(
+            mut v,
+            "nav_grants",
+            if s.tab is .Grants { "checkmark.shield.fill" } else { "checkmark.shield" },
+            "Grants",
+            s.tab is .Grants,
+            grants_count,
+            false,
+            .SwitchTab { tab: .Grants },
+        )
+        draw_sidebar_item(
+            mut v,
+            "nav_activity",
+            "clock.arrow.circlepath",
+            "Activity",
+            s.tab is .Activity,
+            s.snapshot.audit.len(),
+            false,
+            .SwitchTab { tab: .Activity },
+        )
+        v.spacer("sb_grow", .Fixed { pt: 1.0 }, .Fill)
+        draw_sidebar_util_row(mut v, "util_pw", "key.horizontal", "Password", .None, .OpenPasswordModal)
+        draw_sidebar_util_row(mut v, "util_lock", "lock", "Lock vault", .Some("⌘L"), .LockVault)
+        v.col("sb_div_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 6.0) }) { mut v =>
+            v.rect("sb_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            v.decorative()
+        }
+        v.row("sb_footer", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+            draw_app_emblem(mut v, "sb_emblem", 30.0)
+            v.col("ft_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.row("ft_top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("name", "secretd", footer_name_st)
+                    v.rect("udot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                    v.decorative()
+                    v.text("ust", "Unlocked", footer_ok_st)
+                }
+                v.text("sub", "Local encrypted vault", footer_sub_st)
+            }
+        }
+    }
+}
+
+priv fn draw_sheet_header(s: UiState, mut v: ui.View<Msg>) {
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_semibold(17.0) })
+    let title = match s.tab {
+        .Secrets => "Credentials"
+        .Aws => "AWS SSO"
+        .Grants => "Grants"
+        .Activity => "Activity"
+    }
+    let login_in_progress = s.snapshot.aws_login is .Starting | .AwaitingUser { .. } | .Discovering
+    let has_conn = s.snapshot.aws is .Some(_)
+    let has_discovered = match s.snapshot.aws {
+        .Some(a) => !a.discovered_accounts.is_empty()
+        .None => false
+    }
+    v.col("sheet_hdr_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("sheet_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+            v.text("title", title, title_st)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            match s.tab {
+                .Secrets => draw_btn(mut v, "new_secret", "+ New credential", .Primary, .Sm, false, false, .OpenNewSecret)
+                .Aws => {
+                    if has_conn {
+                        if has_discovered {
+                            draw_btn(mut v, "aliases", "Profile aliases", .Secondary, .Sm, false, login_in_progress, .OpenAwsAliases)
+                        }
+                        draw_btn(mut v, "conn", "SSO connection", .Secondary, .Sm, false, login_in_progress, .OpenAwsConnection)
+                        draw_btn(
+                            mut v,
+                            "refresh",
+                            if login_in_progress { "Working…" } else { "Refresh" },
+                            .Primary,
+                            .Sm,
+                            false,
+                            login_in_progress,
+                            .RefreshAws,
+                        )
+                    } else {
+                        draw_btn(mut v, "connect", "Connect AWS", .Primary, .Sm, false, false, .OpenAwsConnection)
+                    }
+                }
+                .Grants | .Activity => {}
+            }
+        }
+        draw_hairline_h(mut v, "sheet_div", DIVIDER_HEX)
+    }
+}
+
+priv fn draw_window(id: WinId, s: UiState, mut v: ui.View<Msg>) {
+    match id {
+        .Main => draw_main_window(s, mut v)
+        .Request => draw_request_window(s, mut v)
+    }
+}
+
+priv fn draw_main_window(s: UiState, mut v: ui.View<Msg>) {
+    if !s.snapshot.vault_exists || !s.snapshot.unlocked {
+        let creating = !s.snapshot.vault_exists
+        let shell_st = v.style(ui.Style {
+            bg: .Some(c_rgb(SHELL_HEX))
+            pad: ui.Insets {
+                left: 24.0
+                top: if is_macos() { 48.0 } else { 24.0 }
+                right: 24.0
+                bottom: 24.0
+            }
+        })
+        v.col("auth_root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shell_st }) { mut v =>
+            let card_st = v.style(ui.Style {
+                bg: .Some(c_rgb(WHITE_HEX))
+                border: .Some(c_rgb(BORDER_HEX))
+                border_w: 1.0
+                radius: 16.0
+                pad: ui.Insets.all(28.0)
+                shadow_blur: 28.0
+                shadow_dy: 10.0
+                shadow_alpha: 0.08
+            })
+            let brand_name_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_semibold(15.5) })
+            let brand_sub_st = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(11.5) })
+            let h1_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_semibold(21.0) })
+            let muted_st = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(13.0) })
+            let foot_st = v.style(ui.Style { color: .Some(c_rgb(SUBTLE_HEX)), font: font_regular(11.0) })
+            v.col("auth_card", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 16.0, style: card_st }) { mut v =>
+                v.row("brand", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    draw_app_emblem(mut v, "emblem", 36.0)
+                    v.col("bt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("name", "secretd", brand_name_st)
+                        v.text("sub", "Local encrypted vault", brand_sub_st)
+                    }
+                }
+                v.col("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("h1", if creating { "Create your vault" } else { "Welcome back" }, h1_st)
+                    v.text(
+                        "sub",
+                        if creating {
+                            "Protect credentials in an encrypted vault that stays on this machine."
+                        } else {
+                            "Unlock your vault to manage credentials and approve access."
+                        },
+                        muted_st,
+                    )
+                }
+                draw_password_field(
+                    mut v,
+                    "pw",
+                    "Master password",
+                    s.auth_password,
+                    .ToggleAuthPasswordReveal,
+                    .SubmitAuth,
+                    { move change => Msg.AuthPasswordChanged { change: move change } },
+                )
+                if creating {
+                    draw_password_field(
+                        mut v,
+                        "pw2",
+                        "Confirm password",
+                        s.auth_confirm,
+                        .ToggleAuthConfirmReveal,
+                        .SubmitAuth,
+                        { move change => Msg.AuthConfirmChanged { change: move change } },
+                    )
+                }
+                if s.auth_error is .Some(err) {
+                    draw_error_banner(mut v, "auth_err", err)
+                }
+                draw_btn(
+                    mut v,
+                    "submit_auth",
+                    if creating { "Create encrypted vault" } else { "Unlock vault" },
+                    .Primary,
+                    .Lg,
+                    true,
+                    false,
+                    .SubmitAuth,
+                )
+                v.row("foot", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                    v.text("f", "AES-256-GCM · PBKDF2-SHA256", foot_st)
+                }
+            }
+        }
+        return
+    }
+
+    let gutter_st = v.style(ui.Style {
+        bg: .Some(c_rgb(SHELL_HEX))
+        pad: ui.Insets { left: 0.0, top: 8.0, right: 8.0, bottom: 8.0 }
+    })
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(c_rgb(WHITE_HEX))
+        border: .Some(c_rgb(BORDER_HEX))
+        border_w: 1.0
+        radius: 12.0
+        clip_children: true
+        shadow_blur: 8.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.04
+    })
+    let scroll_st = v.style(ui.Style {
+        scroll_fade_top: 12u8
+    })
+
+    v.stack("main_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("main_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let search_id = v.scope_id().child("sidebar").child("sb_search_box").child("sb_search_inp")
+            v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .FocusField { id: search_id })
+            v.key(.Char { ch: 'l' }, ui.Mods { cmd: true }, .LockVault)
+            v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .OpenNewSecret)
+            v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .SwitchTab { tab: .Secrets })
+            v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .SwitchTab { tab: .Aws })
+            v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, .SwitchTab { tab: .Grants })
+            v.key(.Char { ch: '4' }, ui.Mods { cmd: true }, .SwitchTab { tab: .Activity })
+            draw_sidebar(s, mut v)
+            v.col("sheet_gutter", ui.Box { w: .Fill, h: .Fill, style: gutter_st }) { mut v =>
+                v.col("content_sheet", ui.Box { w: .Fill, h: .Fill, style: sheet_st }) { mut v =>
+                    draw_sheet_header(s, mut v)
+                    let scroll_pad = ui.Insets { left: 24.0, top: 18.0, right: 24.0, bottom: 24.0 }
+                    v.scroll("main_scroll", ui.Box { w: .Fill, h: .Fill, pad: scroll_pad, style: scroll_st }) { mut v =>
+                        match s.tab {
+                            .Secrets => draw_secrets_tab(s, mut v)
+                            .Aws => draw_aws_tab(s, mut v)
+                            .Grants => draw_grants_tab(s, mut v)
+                            .Activity => draw_activity_tab(s, mut v)
+                        }
+                    }
+                }
+            }
+        }
+
+        if !(s.modal is .None) {
+            draw_modal(s, mut v)
+        }
+
+        if s.toast is .Some(toast) {
+            let toast_box_st = v.style(ui.Style {
+                bg: .Some(c_rgb(if toast.danger { RED_HEX } else { INK_HEX }))
+                radius: 10.0
+                pad: ui.Insets.xy(16.0, 9.0)
+                shadow_blur: 16.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.18
+                overlay: true
+                blocks_input: false
+            })
+            let toast_txt_st = v.style(ui.Style {
+                color: .Some(c_rgb(WHITE_HEX))
+                font: font_medium(13.0)
+            })
+            v.col("toast_wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .End
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 24.0 }
+            }) { mut v =>
+                v.row("toast", ui.Box { w: .Hug, h: .Hug, align: .Center, style: toast_box_st }) { mut v =>
+                    v.text("t", toast.message, toast_txt_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_secrets_tab(s: UiState, mut v: ui.View<Msg>) {
+    let query = ascii_lower(s.search)
+    let visible: Vec<secretd.vault.SecretSummary> = []
+    for sec in s.snapshot.secrets {
+        if query.is_empty() || ascii_lower(sec.name).contains(query) {
+            visible.push(sec.clone())
+        }
+    }
+    let group_st = style_group(mut v)
+    let name_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_medium(13.5) })
+    let sub_st = v.style(ui.Style { color: .Some(c_rgb(SUBTLE_HEX)), font: font_regular(11.5) })
+    let val_box = v.style(ui.Style {
+        bg: .Some(c_rgb(SUBTLE_BG_HEX))
+        border: .Some(c_rgb(BORDER_HEX))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let mono_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_mono(12.5) })
+
+    v.col("secrets_tab", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        if visible.is_empty() {
+            if s.snapshot.secrets.is_empty() {
+                draw_empty_state(
+                    mut v,
+                    "empty",
+                    EmptyCopy {
+                        symbol: "key.slash"
+                        title: "Your vault is empty"
+                        detail: "Add an encrypted credential to store it locally and approve access on demand."
+                    },
+                )
+            } else {
+                draw_empty_state(
+                    mut v,
+                    "empty",
+                    EmptyCopy {
+                        symbol: "magnifyingglass"
+                        title: "No matching credentials"
+                        detail: "Try a different search query or clear the sidebar filter."
+                    },
+                )
+            }
+            return
+        }
+        draw_group_label(mut v, "grp_lbl", "Stored credentials")
+        v.col("secrets_group", ui.Box { w: .Fill, h: .Hug, style: group_st }) { mut v =>
+            let i: u64 = 0u64
+            while i < visible.len() {
+                if i > 0u64 {
+                    draw_hairline_h(mut v, "d_$i", DIVIDER_HEX)
+                }
+                let secret = visible[i].clone()
+                let is_revealed = match s.revealed_name {
+                    .Some(rn) => rn == secret.name
+                    .None => false
+                }
+                v.col("sec_${secret.name}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                        draw_sf_icon(mut v, "ico", "key", 16.0, 14.0, ui.FACE_REGULAR, c_rgb(SUBTLE_HEX))
+                        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("name", secret.name, name_st)
+                            v.text("sub", "Encrypted credential", sub_st)
+                        }
+                        v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            draw_btn(
+                                mut v,
+                                "rev",
+                                if is_revealed { "Hide" } else { "Reveal" },
+                                .Secondary,
+                                .Sm,
+                                false,
+                                false,
+                                .ToggleReveal { name: secret.name.clone() },
+                            )
+                            draw_btn(
+                                mut v,
+                                "edit",
+                                "Edit",
+                                .Secondary,
+                                .Sm,
+                                false,
+                                false,
+                                .OpenEditSecret { name: secret.name.clone() },
+                            )
+                            draw_icon_btn(
+                                mut v,
+                                "del",
+                                "Delete",
+                                "trash",
+                                true,
+                                .OpenDeleteSecret { name: secret.name.clone() },
+                            )
+                        }
+                    }
+                    if is_revealed {
+                        v.col("val_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 28.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.col("val_box", ui.Box { w: .Fill, h: .Hug, style: val_box }) { mut v =>
+                                v.text("val", s.revealed_value, mono_st)
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn draw_aws_tab(s: UiState, mut v: ui.View<Msg>) {
+    let query = ascii_lower(s.search)
+    let group_st = style_group(mut v)
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_medium(13.5) })
+    let muted_sm = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(12.0) })
+    let mono_name_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: ui.Font { size_pt: 13.5, face: ui.FACE_MONO, explicit_face: true } })
+    let role_lbl_st = v.style(ui.Style { color: .Some(c_rgb(SUBTLE_HEX)), font: font_regular(11.5) })
+    let role_val_st = v.style(ui.Style { color: .Some(c_rgb(SECONDARY_INK_HEX)), font: font_mono(12.0) })
+
+    v.col("aws_tab", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        match s.snapshot.aws_login {
+            .Starting => {
+                let st = v.style(ui.Style {
+                    bg: .Some(c_rgb(AMBER_SOFT_HEX))
+                    border: .Some(c_rgba(AMBER_HEX, 0.25))
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.xy(14.0, 10.0)
+                })
+                let txt = v.style(ui.Style { color: .Some(c_rgb(AMBER_HEX)), font: font_medium(12.5) })
+                v.row("st_start", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
+                    draw_sf_icon(mut v, "ico", "arrow.clockwise", 15.0, 13.5, ui.FACE_MEDIUM, c_rgb(AMBER_HEX))
+                    v.text("t", "Checking AWS session…", txt)
+                }
+            }
+            .AwaitingUser { authorization } => {
+                let st = v.style(ui.Style {
+                    bg: .Some(c_rgb(GREEN_SOFT_HEX))
+                    border: .Some(c_rgba(GREEN_HEX, 0.28))
+                    border_w: 1.0
+                    radius: 11.0
+                    pad: ui.Insets.all(16.0)
+                })
+                v.col("await_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st }) { mut v =>
+                    v.row("hrow", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        draw_sf_icon(mut v, "ico", "safari", 16.0, 14.5, ui.FACE_MEDIUM, c_rgb(GREEN_HEX))
+                        v.text("h", "Complete sign-in in your browser", title_st)
+                    }
+                    v.text("d", "Sign in or approve access in the browser on this computer. secretd will continue automatically.", muted_sm)
+                    v.row("brow", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        draw_btn(mut v, "open_url", "Open AWS sign-in", .Primary, .Sm, false, false, .OpenAwsLoginUrl { url: authorization.url.clone() })
+                        v.text("exp", "Expires in ${duration_until_seconds(authorization.expires_at, s.now_ms / 1_000u64)}", muted_sm)
+                    }
+                }
+            }
+            .Discovering => {
+                let st = v.style(ui.Style {
+                    bg: .Some(c_rgb(AMBER_SOFT_HEX))
+                    border: .Some(c_rgba(AMBER_HEX, 0.25))
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.xy(14.0, 10.0)
+                })
+                let txt = v.style(ui.Style { color: .Some(c_rgb(AMBER_HEX)), font: font_medium(12.5) })
+                v.row("st_disc", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
+                    draw_sf_icon(mut v, "ico", "arrow.clockwise", 15.0, 13.5, ui.FACE_MEDIUM, c_rgb(AMBER_HEX))
+                    v.text("t", "Loading AWS accounts and roles…", txt)
+                }
+            }
+            .LoggedIn { expires_at } => {
+                let st = v.style(ui.Style {
+                    bg: .Some(c_rgb(GREEN_SOFT_HEX))
+                    border: .Some(c_rgba(GREEN_HEX, 0.25))
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.xy(14.0, 10.0)
+                })
+                let txt = v.style(ui.Style { color: .Some(c_rgb(GREEN_HEX)), font: font_medium(12.5) })
+                v.row("st_ok", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
+                    draw_sf_icon(mut v, "ico", "checkmark.circle.fill", 15.0, 13.5, ui.FACE_MEDIUM, c_rgb(GREEN_HEX))
+                    v.text("t", "Signed in · token renews automatically (${duration_until_seconds(expires_at, s.now_ms / 1_000u64)} remaining)", txt)
+                }
+            }
+            .Failed { error } => draw_error_banner(mut v, "st_err", error)
+            .Idle => {}
+        }
+
+        let .Some(aws) = s.snapshot.aws else {
+            draw_empty_state(
+                mut v,
+                "step1",
+                EmptyCopy {
+                    symbol: "cloud"
+                    title: "Connect AWS IAM Identity Center"
+                    detail: "Enter your AWS access portal URL to discover accounts and issue short-lived role credentials."
+                },
+            )
+            return
+        }
+
+        v.col("conn_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            draw_group_label(mut v, "conn_lbl", "Connection")
+            v.col("conn_box", ui.Box { w: .Fill, h: .Hug, style: group_st }) { mut v =>
+                v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 13.0) }) { mut v =>
+                    draw_sf_icon(mut v, "ico", "link", 16.0, 14.0, ui.FACE_REGULAR, c_rgb(SUBTLE_HEX))
+                    v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("u", aws.configuration.start_url, title_st)
+                        v.text("reg", "Region · ${aws.configuration.sso_region}", muted_sm)
+                    }
+                    draw_status_pill(
+                        mut v,
+                        "avail",
+                        if aws.logged_in { "Available" } else { "Sign in" },
+                        if aws.logged_in { GREEN_HEX } else { AMBER_HEX },
+                        if aws.logged_in { GREEN_SOFT_HEX } else { AMBER_SOFT_HEX },
+                    )
+                }
+            }
+        }
+
+        if !aws.discovery_complete {
+            draw_empty_state(
+                mut v,
+                "step2",
+                EmptyCopy {
+                    symbol: "safari"
+                    title: "Sign in to discover accounts"
+                    detail: "Complete AWS SSO sign-in to load accounts and available roles."
+                },
+            )
+        } else if aws.discovered_accounts.is_empty() {
+            draw_empty_state(
+                mut v,
+                "no_accts",
+                EmptyCopy {
+                    symbol: "cloud"
+                    title: "No AWS accounts found"
+                    detail: "AWS returned no accounts assigned to this identity."
+                },
+            )
+        } else if aws.configuration.targets.is_empty() {
+            v.row("alias_cta", ui.Box { w: .Fill, h: .Hug, justify: .Start }) { mut v =>
+                draw_btn(mut v, "assign_aliases", "Assign profile aliases", .Primary, .Md, false, false, .OpenAwsAliases)
+            }
+        } else {
+            let visible_targets: Vec<secretd.aws.AwsTarget> = []
+            for t in aws.configuration.targets {
+                let matches = query.is_empty()
+                    || ascii_lower(t.profile).contains(query)
+                    || ascii_lower(t.account_id).contains(query)
+                    || ascii_lower(t.read_only_role).contains(query)
+                    || ascii_lower(t.admin_role).contains(query)
+                if matches {
+                    visible_targets.push(t.clone())
+                }
+            }
+            v.col("prof_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                draw_group_label(mut v, "prof_lbl", "Configured profiles")
+                if visible_targets.is_empty() {
+                    draw_empty_state(
+                        mut v,
+                        "no_match",
+                        EmptyCopy {
+                            symbol: "magnifyingglass"
+                            title: "No matching profiles"
+                            detail: "Try a different search query or clear the sidebar filter."
+                        },
+                    )
+                } else {
+                    v.col("prof_group", ui.Box { w: .Fill, h: .Hug, style: group_st }) { mut v =>
+                        let i: u64 = 0u64
+                        while i < visible_targets.len() {
+                            if i > 0u64 {
+                                draw_hairline_h(mut v, "d_$i", DIVIDER_HEX)
+                            }
+                            let t = visible_targets[i].clone()
+                            v.row("prof_${t.profile}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                                draw_sf_icon(mut v, "ico", "cloud", 16.0, 14.0, ui.FACE_REGULAR, c_rgb(SUBTLE_HEX))
+                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("p", t.profile, mono_name_st)
+                                    v.text("a", "Account ${t.account_id}", muted_sm)
+                                }
+                                v.col("right", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .End }) { mut v =>
+                                    v.row("ro_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        v.text("l", "Read-only", role_lbl_st)
+                                        v.text("v", t.read_only_role, role_val_st)
+                                    }
+                                    v.row("ad_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        v.text("l", "Admin", role_lbl_st)
+                                        v.text("v", t.admin_role, role_val_st)
+                                    }
+                                }
+                            }
+                            i += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_grants_tab(s: UiState, mut v: ui.View<Msg>) {
+    let query = ascii_lower(s.search)
+    let aws_grants: Vec<secretd.controller.AwsCredentialGrant> = []
+    for g in s.snapshot.aws_grants {
+        if query.is_empty() || ascii_lower(g.profile).contains(query) || ascii_lower(compact_process_label(g.process)).contains(query) {
+            aws_grants.push(g.clone())
+        }
+    }
+    let secret_grants: Vec<secretd.grants.Grant> = []
+    for g in s.snapshot.grants {
+        if query.is_empty() || ascii_lower(g.resource).contains(query) || ascii_lower(compact_process_label(g.process)).contains(query) {
+            secret_grants.push(g.clone())
+        }
+    }
+    let denials: Vec<secretd.controller.AwsCredentialDenial> = []
+    for d in s.snapshot.aws_denials {
+        if query.is_empty() || ascii_lower(d.profile).contains(query) || ascii_lower(compact_process_label(d.process)).contains(query) {
+            denials.push(d.clone())
+        }
+    }
+
+    let group_st = style_group(mut v)
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_medium(13.5) })
+    let muted_sm = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(12.0) })
+
+    v.col("grants_tab", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        if !s.snapshot.aws_grants.is_empty() {
+            v.text("note", "Access changes apply to future credential requests. Issued AWS credentials remain valid until they expire.", muted_sm)
+        }
+        if aws_grants.is_empty() && secret_grants.is_empty() && denials.is_empty() {
+            if s.snapshot.grants.is_empty() && s.snapshot.aws_grants.is_empty() && s.snapshot.aws_denials.is_empty() {
+                draw_empty_state(
+                    mut v,
+                    "empty",
+                    EmptyCopy {
+                        symbol: "checkmark.shield"
+                        title: "No active grants"
+                        detail: "Temporary process grants and remembered denials appear here while active."
+                    },
+                )
+            } else {
+                draw_empty_state(
+                    mut v,
+                    "empty",
+                    EmptyCopy {
+                        symbol: "magnifyingglass"
+                        title: "No matching grants"
+                        detail: "Try a different search query or clear the sidebar filter."
+                    },
+                )
+            }
+            return
+        }
+
+        if !aws_grants.is_empty() {
+            v.col("ag_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                draw_group_label(mut v, "ag_lbl", "AWS grants")
+                v.col("ag_group", ui.Box { w: .Fill, h: .Hug, style: group_st }) { mut v =>
+                    let idx: u64 = 0u64
+                    while idx < aws_grants.len() {
+                        if idx > 0u64 {
+                            draw_hairline_h(mut v, "agd_$idx", DIVIDER_HEX)
+                        }
+                        let grant = aws_grants[idx].clone()
+                        let (next_level, switch_label, lvl_fg, lvl_bg) = match grant.level {
+                            .ReadOnly => (secretd.aws.AwsAccessLevel.Admin, "Switch to admin", GREEN_HEX, GREEN_SOFT_HEX)
+                            .Admin => (secretd.aws.AwsAccessLevel.ReadOnly, "Switch to read-only", RED_HEX, RED_SOFT_HEX)
+                        }
+                        v.row("ag_${grant.id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                            draw_sf_icon(mut v, "ico", "cloud", 16.0, 14.0, ui.FACE_REGULAR, c_rgb(SUBTLE_HEX))
+                            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.row("trow", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("t", "AWS ${grant.profile}", title_st)
+                                    draw_pill(mut v, "lvl", grant.level.label(), lvl_fg, lvl_bg)
+                                }
+                                v.text(
+                                    "m",
+                                    "${compact_process_label(grant.process)} · PID ${grant.process.pid} · expires in ${duration_until(grant.expires_at, s.now_ms)}",
+                                    muted_sm,
+                                )
+                            }
+                            v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                draw_btn(mut v, "sw", switch_label, .Secondary, .Sm, false, false, .SwitchAwsGrantLevel { id: grant.id.clone(), level: next_level })
+                                draw_btn(mut v, "ext", "+15 min", .Secondary, .Sm, false, false, .ExtendGrant { id: grant.id.clone(), is_aws: true })
+                                draw_btn(mut v, "rev", "Revoke", .DangerSubtle, .Sm, false, false, .RevokeGrant { id: grant.id.clone(), is_aws: true })
+                            }
+                        }
+                        idx += 1u64
+                    }
+                }
+            }
+        }
+
+        if !secret_grants.is_empty() {
+            v.col("sg_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                draw_group_label(mut v, "sg_lbl", "Credential grants")
+                v.col("sg_group", ui.Box { w: .Fill, h: .Hug, style: group_st }) { mut v =>
+                    let idx: u64 = 0u64
+                    while idx < secret_grants.len() {
+                        if idx > 0u64 {
+                            draw_hairline_h(mut v, "sgd_$idx", DIVIDER_HEX)
+                        }
+                        let grant = secret_grants[idx].clone()
+                        v.row("sg_${grant.id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                            draw_sf_icon(mut v, "ico", "key", 16.0, 14.0, ui.FACE_REGULAR, c_rgb(SUBTLE_HEX))
+                            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("t", grant.resource, title_st)
+                                v.text(
+                                    "m",
+                                    "${compact_process_label(grant.process)} · PID ${grant.process.pid} · expires in ${duration_until(grant.expires_at, s.now_ms)}",
+                                    muted_sm,
+                                )
+                            }
+                            v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                draw_btn(mut v, "ext", "+15 min", .Secondary, .Sm, false, false, .ExtendGrant { id: grant.id.clone(), is_aws: false })
+                                draw_btn(mut v, "rev", "Revoke", .DangerSubtle, .Sm, false, false, .RevokeGrant { id: grant.id.clone(), is_aws: false })
+                            }
+                        }
+                        idx += 1u64
+                    }
+                }
+            }
+        }
+
+        if !denials.is_empty() {
+            v.col("dn_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                draw_group_label(mut v, "dn_lbl", "Remembered denials")
+                v.col("dn_group", ui.Box { w: .Fill, h: .Hug, style: group_st }) { mut v =>
+                    let idx: u64 = 0u64
+                    while idx < denials.len() {
+                        if idx > 0u64 {
+                            draw_hairline_h(mut v, "dnd_$idx", DIVIDER_HEX)
+                        }
+                        let denial = denials[idx].clone()
+                        v.row("dn_${denial.id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                            draw_sf_icon(mut v, "ico", "hand.raised", 16.0, 14.0, ui.FACE_REGULAR, c_rgb(RED_HEX))
+                            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.row("trow", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("t", "AWS ${denial.profile}", title_st)
+                                    draw_pill(mut v, "blk", "Blocked", RED_HEX, RED_SOFT_HEX)
+                                }
+                                v.text(
+                                    "m",
+                                    "${compact_process_label(denial.process)} · PID ${denial.process.pid} · expires in ${duration_until(denial.expires_at, s.now_ms)}",
+                                    muted_sm,
+                                )
+                            }
+                            draw_btn(mut v, "unb", "Unblock", .Secondary, .Sm, false, false, .UnblockAwsDenial { id: denial.id.clone() })
+                        }
+                        idx += 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_activity_tab(s: UiState, mut v: ui.View<Msg>) {
+    let query = ascii_lower(s.search)
+    let visible: Vec<secretd.controller.AuditEntry> = []
+    for entry in s.snapshot.audit {
+        let lbl = audit_label(entry.action)
+        let matches = query.is_empty()
+            || ascii_lower(entry.secret).contains(query)
+            || ascii_lower(lbl).contains(query)
+            || ascii_lower(compact_process_label(entry.process)).contains(query)
+        if matches {
+            visible.push(entry.clone())
+        }
+    }
+    let group_st = style_group(mut v)
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_medium(13.5) })
+    let muted_sm = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(12.0) })
+    let time_st = v.style(ui.Style { color: .Some(c_rgb(SUBTLE_HEX)), font: font_regular(12.0) })
+
+    v.col("activity_tab", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        if visible.is_empty() {
+            if s.snapshot.audit.is_empty() {
+                draw_empty_state(
+                    mut v,
+                    "empty",
+                    EmptyCopy {
+                        symbol: "clock.arrow.circlepath"
+                        title: "No activity yet"
+                        detail: "A memory-only audit log of credential approvals and denials appears here."
+                    },
+                )
+            } else {
+                draw_empty_state(
+                    mut v,
+                    "empty",
+                    EmptyCopy {
+                        symbol: "magnifyingglass"
+                        title: "No matching activity"
+                        detail: "Try a different search query or clear the sidebar filter."
+                    },
+                )
+            }
+            return
+        }
+        draw_group_label(mut v, "lbl", "Session activity · cleared on exit")
+        v.col("act_group", ui.Box { w: .Fill, h: .Hug, style: group_st }) { mut v =>
+            let idx: u64 = 0u64
+            while idx < visible.len() {
+                if idx > 0u64 {
+                    draw_hairline_h(mut v, "d_$idx", DIVIDER_HEX)
+                }
+                let entry = visible[idx].clone()
+                let (sym, sym_color): (str, ui.Color) = match entry.action {
+                    .Denied | .TimedOut | .Revoked => ("xmark.circle.fill", c_rgb(RED_HEX))
+                    .AwsAccessChanged { .. } => ("arrow.left.arrow.right.circle.fill", c_rgb(ACCENT_HEX))
+                    _ => ("checkmark.circle.fill", c_rgb(GREEN_HEX))
+                }
+                v.row("au_${entry.id}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 11.0) }) { mut v =>
+                    draw_sf_icon(mut v, "ico", sym, 17.0, 15.0, ui.FACE_MEDIUM, sym_color)
+                    v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("act", audit_label(entry.action), title_st)
+                            draw_code_chip(mut v, "sec", entry.secret)
+                        }
+                        v.text("proc", "${compact_process_label(entry.process)} · PID ${entry.process.pid}", muted_sm)
+                    }
+                    v.text("ago", duration_since(entry.occurred_at, s.now_ms), time_st)
+                }
+                idx += 1u64
+            }
+        }
+    }
+}
+
+priv fn draw_modal(s: UiState, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(c_rgba(0x09090bu32, 0.28))
+    })
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets.zero()
+    })
+    let panel_w: f32 = if s.modal is .AwsAliases { 680.0 } else { 480.0 }
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(c_rgb(WHITE_HEX))
+        border: .Some(c_rgb(BORDER_HEX))
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.all(22.0)
+        shadow_blur: 32.0
+        shadow_dy: 12.0
+        shadow_alpha: 0.18
+    })
+    let muted_sm = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(12.5) })
+
+    v.stack("modal_overlay", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(.CloseModal)
+        v.decorative()
+        v.col("center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                v.col("modal_panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Hug, max_h: 620.0, gap: 14.0, style: panel_st }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .CloseModal)
+                    match s.modal {
+                        .Secret { original_name } => {
+                            draw_modal_header(mut v, if original_name is .Some(_) { "Edit credential" } else { "New credential" }, .None)
+                            draw_labeled_field_submit(mut v, "sn", "Name", s.secret_name, .SaveSecret, { move val => Msg.SecretNameChanged { value: move val } })
+                            draw_labeled_field_submit(mut v, "sv", "Value", s.secret_value, .SaveSecret, { move val => Msg.SecretValueChanged { value: move val } })
+                            if s.form_error is .Some(err) { draw_error_banner(mut v, "err", err) }
+                            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                                draw_btn(mut v, "cancel", "Cancel", .Secondary, .Md, false, false, .CloseModal)
+                                draw_btn(mut v, "save", "Save credential", .Primary, .Md, false, false, .SaveSecret)
+                            }
+                        }
+                        .Password => {
+                            draw_modal_header(mut v, "Change master password", .None)
+                            draw_password_field(
+                                mut v,
+                                "np",
+                                "New password",
+                                s.new_password,
+                                .ToggleNewPasswordReveal,
+                                .SavePassword,
+                                { move change => Msg.NewPasswordChanged { change: move change } },
+                            )
+                            draw_password_field(
+                                mut v,
+                                "cp",
+                                "Confirm password",
+                                s.confirm_password,
+                                .ToggleConfirmPasswordReveal,
+                                .SavePassword,
+                                { move change => Msg.ConfirmPasswordChanged { change: move change } },
+                            )
+                            if s.form_error is .Some(err) { draw_error_banner(mut v, "err", err) }
+                            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                                draw_btn(mut v, "cancel", "Cancel", .Secondary, .Md, false, false, .CloseModal)
+                                draw_btn(mut v, "save", "Update password", .Primary, .Md, false, false, .SavePassword)
+                            }
+                        }
+                        .AwsConnection => {
+                            draw_modal_header(
+                                mut v,
+                                "Connect AWS IAM Identity Center",
+                                .Some("The portal connection and resulting login tokens stay in the encrypted vault."),
+                            )
+                            draw_labeled_field_submit(mut v, "url", "AWS access portal URL", s.aws_start_url, .SaveAwsConnection, { move val => Msg.AwsStartUrlChanged { value: move val } })
+                            draw_labeled_field_submit(mut v, "reg", "IAM Identity Center region", s.aws_region, .SaveAwsConnection, { move val => Msg.AwsRegionChanged { value: move val } })
+                            if s.form_error is .Some(err) { draw_error_banner(mut v, "err", err) }
+                            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                                draw_btn(mut v, "cancel", "Cancel", .Secondary, .Md, false, false, .CloseModal)
+                                draw_btn(mut v, "save", "Save and sign in", .Primary, .Md, false, false, .SaveAwsConnection)
+                            }
+                        }
+                        .AwsAliases => {
+                            let item_card = v.style(ui.Style {
+                                bg: .Some(c_rgb(SUBTLE_BG_HEX))
+                                border: .Some(c_rgb(BORDER_HEX))
+                                border_w: 1.0
+                                radius: 10.0
+                                pad: ui.Insets.all(14.0)
+                            })
+                            let bold = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_semibold(13.5) })
+                            draw_modal_header(mut v, "Assign AWS profile aliases", .None)
+                            v.scroll("alias_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 400.0 } }) { mut v =>
+                                v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                                    let i: u64 = 0u64
+                                    while i < s.aws_aliases.len() {
+                                        let draft = s.aws_aliases[i].clone()
+                                        let idx = i
+                                        v.col("al_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: item_card }) { mut v =>
+                                            v.text("acct", "${draft.account_name} (${draft.account_id})", bold)
+                                            v.text("email", draft.email_address, muted_sm)
+                                            draw_labeled_field(mut v, "prof", "Local profile alias", draft.profile, { move val => Msg.AwsAliasProfileChanged { index: idx, value: move val } })
+                                            v.row("roles", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                                                v.col("ro_c", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                                    draw_labeled_field(mut v, "ro", "Read-only role", draft.read_only_role, { move val => Msg.AwsAliasReadRoleChanged { index: idx, value: move val } })
+                                                }
+                                                v.col("ad_c", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                                    draw_labeled_field(mut v, "ad", "Admin role", draft.admin_role, { move val => Msg.AwsAliasAdminRoleChanged { index: idx, value: move val } })
+                                                }
+                                            }
+                                            let avail = std.text.join(draft.roles, ", ")
+                                            v.text("av", "Available roles: $avail", muted_sm)
+                                        }
+                                        i += 1u64
+                                    }
+                                }
+                            }
+                            if s.form_error is .Some(err) { draw_error_banner(mut v, "err", err) }
+                            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                                draw_btn(mut v, "cancel", "Cancel", .Secondary, .Md, false, false, .CloseModal)
+                                draw_btn(mut v, "save", "Save profile aliases", .Primary, .Md, false, false, .SaveAwsAliases)
+                            }
+                        }
+                        .Delete { name } => {
+                            draw_modal_header(mut v, "Delete credential?", .None)
+                            v.text("d", "Permanently delete \"$name\" from the encrypted vault?", muted_sm)
+                            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                                draw_btn(mut v, "cancel", "Cancel", .Secondary, .Md, false, false, .CloseModal)
+                                draw_btn(mut v, "confirm", "Delete", .Danger, .Md, false, false, .ConfirmDeleteSecret { name: name.clone() })
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn draw_request_window(s: UiState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(c_rgb(SHELL_HEX))
+        pad: ui.Insets.all(8.0)
+    })
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(c_rgb(WHITE_HEX))
+        border: .Some(c_rgb(BORDER_HEX))
+        border_w: 1.0
+        radius: 12.0
+        clip_children: true
+        shadow_blur: 8.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.05
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_semibold(15.0) })
+    let footer_st = v.style(ui.Style {
+        bg: .Some(c_rgb(GROUP_BG_HEX))
+        pad: ui.Insets.xy(18.0, 12.0)
+    })
+    let show_aws = should_show_aws_first(s.snapshot)
+    let total_pending = s.snapshot.pending.len() + s.snapshot.pending_aws.len()
+
+    v.col("req_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseRequest)
+        v.col("req_sheet", ui.Box { w: .Fill, h: .Fill, style: sheet_st }) { mut v =>
+            v.col("bar_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                    draw_app_emblem(mut v, "b", 24.0)
+                    v.text("title", "Access request", title_st)
+                    if total_pending > 1u64 {
+                        draw_pill(mut v, "cnt", "$total_pending pending", AMBER_HEX, AMBER_SOFT_HEX)
+                    }
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    draw_icon_btn(mut v, "dismiss_req", "Dismiss", "xmark", false, .CloseRequest)
+                }
+                draw_hairline_h(mut v, "req_hdr_div", DIVIDER_HEX)
+            }
+            v.scroll("req_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(18.0, 16.0) }) { mut v =>
+                v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                    if s.request_error is .Some(err) {
+                        draw_error_banner(mut v, "err", err)
+                    }
+                    if show_aws {
+                        if !s.snapshot.pending_aws.is_empty() {
+                            draw_aws_request_body(s, s.snapshot.pending_aws[0], mut v)
+                        }
+                    } else if !s.snapshot.pending.is_empty() {
+                        draw_secret_request_body(s, s.snapshot.pending[0], mut v)
+                    }
+                }
+            }
+            if (show_aws && !s.snapshot.pending_aws.is_empty()) || (!show_aws && !s.snapshot.pending.is_empty()) {
+                draw_hairline_h(mut v, "req_ftr_div", DIVIDER_HEX)
+                v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: footer_st }) { mut v =>
+                    if show_aws {
+                        let req = s.snapshot.pending_aws[0].clone()
+                        draw_btn(
+                            mut v,
+                            "deny",
+                            if req.verified { "Deny for 30 min" } else { "Deny" },
+                            .DangerSubtle,
+                            .Md,
+                            false,
+                            false,
+                            .RespondAws { id: req.id.clone(), level: .None },
+                        )
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        if s.snapshot.unlocked {
+                            draw_btn(mut v, "ro", "Grant read-only", .Primary, .Md, false, false, .RespondAws { id: req.id.clone(), level: .Some(.ReadOnly) })
+                            draw_btn(mut v, "admin", "Grant admin", .Danger, .Md, false, false, .RespondAws { id: req.id.clone(), level: .Some(.Admin) })
+                        } else {
+                            draw_btn(mut v, "unlock", "Open secretd to unlock", .Primary, .Md, false, false, .OpenMainFromRequest)
+                        }
+                    } else {
+                        let req = s.snapshot.pending[0].clone()
+                        draw_btn(mut v, "deny", "Deny", .DangerSubtle, .Md, false, false, .RespondSecret { id: req.id.clone(), decision: .Deny })
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        if s.snapshot.unlocked {
+                            draw_btn(mut v, "once", "Allow once", .Secondary, .Md, false, false, .RespondSecret { id: req.id.clone(), decision: .Once })
+                            if req.verified {
+                                draw_btn(mut v, "grant", "Grant for 30 minutes", .Primary, .Md, false, false, .RespondSecret { id: req.id.clone(), decision: .Temporary })
+                            }
+                        } else {
+                            draw_btn(mut v, "unlock", "Open secretd to unlock", .Primary, .Md, false, false, .OpenMainFromRequest)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_process_selector(
+    s: UiState,
+    request_id: str,
+    processes: [secretd.process.ProcessIdentity],
+    verified: bool,
+    mut v: ui.View<Msg>,
+) {
+    let selected = selected_grant_process(s, request_id, processes)
+    let grantable: Vec<secretd.process.ProcessIdentity> = []
+    let i = processes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !secretd.process.is_launchd_process(processes[i]) {
+            grantable.push(processes[i].clone())
+        }
+    }
+    let requester: Option<secretd.process.ProcessIdentity> = default_grant_process(processes)
+    let muted_xs = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(12.0), pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+    let pid_st = v.style(ui.Style { color: .Some(c_rgb(SUBTLE_HEX)), font: font_mono(11.5) })
+    let proc_reg_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_regular(13.0) })
+    let proc_sel_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_medium(13.0) })
+    let green_xs = v.style(ui.Style { color: .Some(c_rgb(GREEN_HEX)), font: font_medium(12.0), pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+    let group_st = style_group(mut v)
+
+    v.col("proc_sel", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        draw_group_label(mut v, "h", if verified { "Process boundary" } else { "Requesting process" })
+        v.text(
+            "d",
+            if verified {
+                "Choose a process to include its child processes."
+            } else {
+                "This process chain is informational because access can only be allowed once."
+            },
+            muted_xs,
+        )
+        v.col("tree", ui.Box { w: .Fill, h: .Hug, style: group_st }) { mut v =>
+            let depth: u64 = 0u64
+            while depth < grantable.len() {
+                if depth > 0u64 {
+                    draw_hairline_h(mut v, "d_$depth", DIVIDER_HEX)
+                }
+                let proc = grantable[depth].clone()
+                let is_selected = match selected {
+                    .Some(sel) => secretd.process.same_process(sel, proc)
+                    .None => false
+                }
+                let is_req = match requester {
+                    .Some(rq) => secretd.process.same_process(rq, proc)
+                    .None => false
+                }
+                let indent = depth.to_f32() * 16.0
+                let row_key = "p_${proc.pid}"
+                let owner = v.scope_id().child(row_key)
+                let row_st = if verified {
+                    v.style(ui.Style {
+                        bg: .Some(if is_selected { c_rgba(ACCENT_HEX, 0.08) } else { ui.Color.clear() })
+                        hover_bg: .Some(c_rgba(INK_HEX, 0.035))
+                        pressed_bg: .Some(c_rgba(ACCENT_HEX, 0.13))
+                        pad: ui.Insets { left: 12.0 + indent, top: 8.0, right: 12.0, bottom: 8.0 }
+                        focus_for: owner
+                    })
+                } else {
+                    v.style(ui.Style {
+                        pad: ui.Insets { left: 12.0 + indent, top: 8.0, right: 12.0, bottom: 8.0 }
+                    })
+                }
+                v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                    if verified {
+                        v.on_click(.SelectGrantProcess { request_id: request_id.clone(), process: proc.clone() })
+                        v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                        let ring_st = v.style(ui.Style {
+                            corners: .Circle
+                            border_w: if is_selected { 0.0 } else { 1.5 }
+                            bg: .Some(if is_selected { c_rgb(ACCENT_HEX) } else { ui.Color.clear() })
+                            border: if is_selected { .None } else { .Some(c_rgb(CTRL_BORDER_HOVER_HEX)) }
+                            pad: ui.Insets.all(5.0)
+                        })
+                        v.stack("ring", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: ring_st }) { mut v =>
+                            v.decorative()
+                            if is_selected {
+                                let dot_st = v.style(ui.Style {
+                                    corners: .Circle
+                                    bg: .Some(c_rgb(WHITE_HEX))
+                                })
+                                v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                                v.decorative()
+                            }
+                        }
+                    }
+                    v.text("cmd", compact_process_label(proc), if is_selected && verified { proc_sel_st } else { proc_reg_st })
+                    v.text("pid", "PID ${proc.pid}", pid_st)
+                    if is_req {
+                        draw_pill(mut v, "req_tag", "requester", GREEN_HEX, GREEN_SOFT_HEX)
+                    }
+                }
+                depth += 1u64
+            }
+        }
+        if verified && selected is .Some(sel) {
+            let exe_name = last_segment(sel.executable)
+            v.text("sel_note", "Selected: $exe_name and its child processes.", green_xs)
+        }
+    }
+}
+
+priv fn draw_secret_request_body(s: UiState, req: secretd.controller.PendingRequest, mut v: ui.View<Msg>) {
+    let summary_st = v.style(ui.Style {
+        bg: .Some(c_rgb(GROUP_BG_HEX))
+        border: .Some(c_rgb(if req.verified { BORDER_HEX } else { AMBER_HEX }))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+    let h_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_semibold(14.5) })
+    let muted_meta = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(12.0) })
+
+    v.col("sec_req", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+        v.row("summary", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: summary_st }) { mut v =>
+            draw_sf_icon(mut v, "ico", "key.fill", 20.0, 17.0, ui.FACE_MEDIUM, c_rgb(ACCENT_HEX))
+            v.col("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("h", "Secret requested", h_st)
+                v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("slbl", "Secret", muted_meta)
+                    draw_code_chip(mut v, "sec_chip", req.secret)
+                }
+            }
+            draw_status_pill(
+                mut v,
+                "ver",
+                if req.verified { "Verified" } else { "Unverified" },
+                if req.verified { GREEN_HEX } else { AMBER_HEX },
+                if req.verified { GREEN_SOFT_HEX } else { AMBER_SOFT_HEX },
+            )
+        }
+        draw_process_selector(s, req.id, req.process_tree.view_of(), req.verified, mut v)
+    }
+}
+
+priv fn draw_aws_request_body(s: UiState, req: secretd.controller.PendingAwsCredentialRequest, mut v: ui.View<Msg>) {
+    let summary_st = v.style(ui.Style {
+        bg: .Some(c_rgb(GROUP_BG_HEX))
+        border: .Some(c_rgb(if req.verified { BORDER_HEX } else { AMBER_HEX }))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+    let h_st = v.style(ui.Style { color: .Some(c_rgb(INK_HEX)), font: font_semibold(14.5) })
+    let muted_meta = v.style(ui.Style { color: .Some(c_rgb(MUTED_HEX)), font: font_regular(12.0) })
+
+    v.col("aws_req", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+        v.row("summary", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: summary_st }) { mut v =>
+            draw_sf_icon(mut v, "ico", "cloud.fill", 20.0, 17.0, ui.FACE_MEDIUM, c_rgb(ACCENT_HEX))
+            v.col("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("h", "AWS credentials requested", h_st)
+                v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("plbl", "Profile", muted_meta)
+                    draw_code_chip(mut v, "prof_chip", req.profile)
+                }
+            }
+            draw_status_pill(
+                mut v,
+                "ver",
+                if req.verified { "Verified" } else { "Unverified" },
+                if req.verified { GREEN_HEX } else { AMBER_HEX },
+                if req.verified { GREEN_SOFT_HEX } else { AMBER_SOFT_HEX },
+            )
+        }
+        draw_process_selector(s, req.id, req.process_tree.view_of(), req.verified, mut v)
+    }
+}
+
+pub fn run_desktop(show_on_launch: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, http.Client, ui.WindowHost, ui.desktop.Host, secretd.tray.TraySys } {
+    let vault_path = secretd.paths.default_vault_path() catch {
+        secretd.paths.PathError { message } => {
+            std.sys.Stdio.eprintln("secretd: $message")
+            return 1u8
+        }
+    }
+    let runtime_path = secretd.paths.default_runtime_path() catch {
+        secretd.paths.PathError { message } => {
+            std.sys.Stdio.eprintln("secretd: $message")
+            return 1u8
+        }
+    }
+
+    let bound = secretd.ipc.BoundServer.bind(runtime_path) catch {
+        secretd.ipc.IpcError { message } => {
+            std.sys.Stdio.eprintln("secretd: $message")
+            return 1u8
+        }
+    }
+
+    secretd.tray.configure_accessory_app()
+
+    let controller = std.sync.Shared.new_mutex(secretd.controller.Controller.new(vault_path))
+    defer std.sync.Shared.release_mutex(move controller)
+
+    let aws_op_lock = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move aws_op_lock)
+
+    let shutdown = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move shutdown)
+
+    let aws_login_ch = std.sync.Channel.new<u8>(8u64)
+    let aws_login_tx = aws_login_ch.sink()
+
+    let initial_snap = std.sync.Shared.with_mutex(controller, { mut c => c.snapshot() })
+    let init_status: secretd.icon.TrayStatus = if initial_snap.unlocked { .Unlocked } else { .Locked }
+    let init_icon = secretd.icon.decode_tray_icon(init_status) catch {
+        secretd.icon.IconError { .. } => secretd.icon.DecodedIcon { rgba: [], width: 0u32, height: 0u32 }
+    }
+    let init_pending = (initial_snap.pending.len() + initial_snap.pending_aws.len()).to_u32()
+    let init_tooltip = format_tray_tooltip(initial_snap)
+    let _ = secretd.tray.init_tray(init_icon.rgba.view_of(), init_icon.width, init_icon.height, initial_snap.unlocked, init_pending)
+    defer secretd.tray.shutdown_tray()
+    secretd.tray.set_tooltip(init_tooltip)
+
+    let wake_fd = secretd.tray.wake_fd()
+
+    let ui_state = UiState {
+        main_open: show_on_launch
+        wake_fd
+        snapshot: initial_snap.clone()
+        tray_status: init_status
+        tray_synced: true
+        last_tray_unlocked: initial_snap.unlocked
+        last_tray_pending: init_pending
+        last_tray_tooltip: init_tooltip
+        now_ms: secretd.grants.now_millis()
+    }
+
+    let bound_ch = std.sync.Channel.new<secretd.ipc.BoundServer>(1u64)
+    let _ = match bound_ch.try_send(move bound) {
+        .Ok(()) => true
+        .Err(.Full { item: b }) => { secretd.ipc.BoundServer.close(move b); false }
+        .Err(.Closed { item: b }) => { secretd.ipc.BoundServer.close(move b); false }
+    }
+
+    let (shutdown_rx, shutdown_tx): (i32, i32) = match secretd.tray.pipe_open() {
+        .Some(pair) => pair
+        .None => (-1i32, -1i32)
+    }
+    defer {
+        secretd.tray.pipe_close(shutdown_rx)
+        secretd.tray.pipe_close(shutdown_tx)
+    }
+
+    scope {
+        let server_task = fork {
+            let bound_opt = try {
+                Option<secretd.ipc.BoundServer>.Some(bound_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => Option<secretd.ipc.BoundServer>.None
+            }
+            if move bound_opt is .Some(srv) {
+                secretd.ipc.run_server(move srv, controller, aws_op_lock, aws_login_tx, shutdown, shutdown_rx)
+            }
+        }
+        let login_task = fork {
+            secretd.ipc.run_aws_login_worker(aws_login_ch, controller, aws_op_lock)
+        }
+
+        let runner = ui.app.Runner.open<WinId, Msg>()
+        defer runner.close()
+        runner.set_quit_policy(.Explicit)
+
+        let running = true
+        let main_configured_handle: u64 = 0u64
+        let app_policy_synced = false
+        while running && !runner.should_exit() {
+            let has_pending = !ui_state.snapshot.pending.is_empty() || !ui_state.snapshot.pending_aws.is_empty()
+            if (ui_state.main_open && runner.window_handle(.Main) == 0u64)
+                || (!app_policy_synced && (ui_state.main_open || has_pending)) {
+                secretd.tray.notify_state()
+            }
+            running = runner.next(
+                mut ui_state,
+                { s, mut sh => declare_shell(s, mut sh) },
+                { id, s, mut v => draw_window(id, s, mut v) },
+                { mut s, move msg, mut cmds =>
+                    handle_msg(mut s, move msg, mut cmds, controller, aws_login_tx)
+                },
+            )
+            let mh = runner.window_handle(.Main)
+            if mh == 0u64 {
+                main_configured_handle = 0u64
+            } else if mh != main_configured_handle {
+                if runner.with_window(.Main, { mut w =>
+                    let _ = w.set_dock_icon_visible(false)
+                    let _ = w.set_window_level(.Floating)
+                }) {
+                    secretd.tray.configure_accessory_app()
+                    main_configured_handle = mh
+                    app_policy_synced = true
+                }
+            }
+            let rh = runner.window_handle(.Request)
+            if rh != 0u64 && !app_policy_synced {
+                if runner.with_window(.Request, { mut w =>
+                    let _ = w.set_dock_icon_visible(false)
+                }) {
+                    secretd.tray.configure_accessory_app()
+                    app_policy_synced = true
+                }
+            }
+            if ui_state.raise_main {
+                ui_state.raise_main = false
+                if ui_state.main_open {
+                    let _ = runner.with_window(.Main, { mut w => w.set_visible(true) })
+                }
+            }
+            let (did_tray, tray_quit) = drain_tray_events(mut ui_state, controller)
+            if tray_quit {
+                runner.request_quit()
+            }
+            let dirty = secretd.tray.take_state_dirty()
+            if did_tray || dirty {
+                sync_snapshot_and_tray(mut ui_state, controller)
+            }
+        }
+
+        std.sync.Shared.with(shutdown, { a => a.store(true, .Relaxed) })
+        secretd.tray.pipe_wake(shutdown_tx)
+        std.sync.Shared.with_mutex(controller, { mut c => c.lock() })
+        std.sync.Channel.close(aws_login_ch)
+        std.tasks.Task.join_ok(move server_task)
+        std.tasks.Task.join_ok(move login_task)
+    }
+
+    std.sync.Channel.close_drain(move bound_ch) { move b => secretd.ipc.BoundServer.close(move b) }
+    std.sync.Sink.release(move aws_login_tx)
+    std.sync.Channel.release(move aws_login_ch)
+    0u8
+}
+
+priv fn format_tray_tooltip(snap: secretd.controller.AppSnapshot) -> str {
+    let pending_count = snap.pending.len() + snap.pending_aws.len()
+    if pending_count > 0u64 {
+        let suffix = if pending_count == 1u64 { "" } else { "s" }
+        "secretd — $pending_count request$suffix pending"
+    } else if snap.unlocked {
+        "secretd — unlocked · ${snap.secrets.len()} credentials"
+    } else {
+        "secretd — locked"
+    }
+}
+
+priv fn declare_shell(s: UiState, mut sh: ui.app.Shell<WinId, Msg>) {
+    let has_pending = !s.snapshot.pending.is_empty() || !s.snapshot.pending_aws.is_empty()
+    let has_windows = s.main_open || has_pending
+    if s.main_open && s.toast is .Some(_) {
+        sh.every("toast", std.time.millis(250i64), .Tick)
+    } else if s.main_open && s.snapshot.unlocked && s.tab is .Grants {
+        sh.every("grants", std.time.millis(1_000i64), .Tick)
+    }
+    if s.wake_fd >= 0i32 && (has_windows || !is_macos()) {
+        sh.fd(s.wake_fd, .Wake)
+    }
+    sh.on_quit(.QuitApp)
+    if s.main_open {
+        let sidebar_w: f32 = if s.snapshot.vault_exists && s.snapshot.unlocked { SIDEBAR_W } else { 0.0 }
+        sh.window_with(
+            .Main,
+            "secretd",
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: s.main_size
+                    min: .Some(ui.app.Size { w: 740.0, h: 520.0 })
+                    toolbar: .Unified { sidebar_w }
+                    close: .Ask
+                }
+                theme: .Light
+            },
+        )
+        sh.on_close(.CloseMain)
+        sh.on_change({ info => Msg.MainWindowChanged { w: info.w, h: info.h } })
+    }
+    if has_pending {
+        sh.window_with(
+            .Request,
+            "secretd access request",
+            ui.app.WindowSpec {
+                kind: .FloatingPanel {
+                    size: ui.app.Size { w: REQUEST_WINDOW_W, h: REQUEST_WINDOW_H }
+                    min: .Some(ui.app.Size { w: 520.0, h: 420.0 })
+                    focus: .NonActivating
+                    close: .Ask
+                }
+                theme: .Light
+            },
+        )
+        sh.on_close(.CloseRequest)
+    }
+}
+
+priv fn clear_sensitive(mut s: UiState) {
+    s.auth_password.clear()
+    s.auth_confirm.clear()
+    s.secret_name = ""
+    s.secret_value = ""
+    s.new_password.clear()
+    s.confirm_password.clear()
+    s.aws_aliases.clear()
+    s.modal = .None
+    s.revealed_name = .None
+    s.revealed_value = ""
+    s.form_error = .None
+    s.auth_error = .None
+}
+
+priv fn set_toast(mut s: UiState, message: str, danger: bool) needs { std.sys.Clock } {
+    s.toast = .Some(ToastState {
+        message: message.clone()
+        danger
+        expires_at_ms: secretd.grants.saturating_add_u64(secretd.grants.now_millis(), 2_800u64)
+    })
+}
+
+priv fn sync_snapshot_and_tray(
+    mut s: UiState,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.desktop.Host, secretd.tray.TraySys } {
+    let now = secretd.grants.now_millis()
+    s.now_ms = now
+    if s.toast is .Some(t) && now >= t.expires_at_ms {
+        s.toast = .None
+    }
+    if s.tab is .Grants && secretd.grants.saturating_sub_u64(now, s.last_grant_prune_ms) >= 1_000u64 {
+        std.sync.Shared.with_mutex(controller, { mut c => c.prune_exited_aws_grants() })
+        s.last_grant_prune_ms = now
+    }
+    let snap = std.sync.Shared.with_mutex(controller, { mut c => c.snapshot() })
+    let new_status: secretd.icon.TrayStatus = if snap.unlocked { .Unlocked } else { .Locked }
+    if new_status != s.tray_status {
+        if (try { Option<secretd.icon.DecodedIcon>.Some(secretd.icon.decode_tray_icon(new_status)?) } catch { secretd.icon.IconError { .. } => .None }) is .Some(icon) {
+            secretd.tray.set_icon(icon.rgba.view_of(), icon.width, icon.height)
+        }
+        s.tray_status = new_status
+    }
+    let pending_count = snap.pending.len() + snap.pending_aws.len()
+    let pending_u32 = pending_count.to_u32()
+    let tooltip = format_tray_tooltip(snap)
+    if !s.tray_synced || tooltip != s.last_tray_tooltip {
+        secretd.tray.set_tooltip(tooltip)
+        s.last_tray_tooltip = tooltip
+    }
+    if !s.tray_synced || snap.unlocked != s.last_tray_unlocked || pending_u32 != s.last_tray_pending {
+        secretd.tray.rebuild_menu(snap.unlocked, pending_u32)
+        s.last_tray_unlocked = snap.unlocked
+        s.last_tray_pending = pending_u32
+    }
+    s.tray_synced = true
+
+    match snap.aws_login {
+        .Starting | .Discovering => {
+            s.opened_aws_login_url = .None
+            s.main_open = true
+            s.tab = .Aws
+        }
+        .AwaitingUser { authorization } => {
+            s.main_open = true
+            s.tab = .Aws
+            let should_open = match s.opened_aws_login_url {
+                .Some(prev) => prev != authorization.url
+                .None => true
+            }
+            if should_open {
+                s.opened_aws_login_url = .Some(authorization.url.clone())
+                let open_err: Option<str> = try {
+                    ui.desktop.Host.open_url(authorization.url)?
+                    Option<str>.None
+                } catch {
+                    ui.desktop.Error.Failed { message } => .Some(message)
+                    ui.desktop.Error.Unsupported {} => .Some("Opening browser URLs is unsupported on this platform")
+                    ui.desktop.Error.InvalidUrl { message } => .Some(message)
+                    ui.desktop.Error.InvalidInput { message } => .Some(message)
+                }
+                if open_err is .Some(err_msg) {
+                    set_toast(mut s, err_msg, true)
+                }
+            }
+        }
+        _ => s.opened_aws_login_url = .None
+    }
+
+    s.snapshot = move snap
+}
+
+priv fn drain_tray_events(
+    mut s: UiState,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+) -> (bool, bool) needs { std.sys.Clock, std.sys.Random, secretd.tray.TraySys } {
+    let did_event = false
+    let should_quit = false
+    loop {
+        match secretd.tray.poll_event() {
+            .None => break
+            .Show => {
+                did_event = true
+                if s.main_open {
+                    s.raise_main = true
+                } else {
+                    s.main_open = true
+                }
+            }
+            .Toggle => {
+                did_event = true
+                if s.main_open {
+                    clear_sensitive(mut s)
+                    s.main_open = false
+                } else {
+                    s.main_open = true
+                }
+            }
+            .Lock => {
+                did_event = true
+                clear_sensitive(mut s)
+                std.sync.Shared.with_mutex(controller, { mut c => c.lock() })
+            }
+            .Quit => {
+                did_event = true
+                should_quit = true
+            }
+        }
+    }
+    (did_event, should_quit)
+}
+
+priv fn handle_msg(
+    mut s: UiState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+    aws_login_tx: std.sync.Sink<u8>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, ui.desktop.Host, secretd.tray.TraySys } {
+    match move msg {
+        .Noop => {}
+        .MainWindowChanged { w, h } => {
+            if w >= 740.0 && h >= 520.0 {
+                s.main_size = ui.app.Size { w, h }
+            }
+        }
+        .Tick | .Wake => {
+            let (_, should_quit) = drain_tray_events(mut s, controller)
+            if should_quit {
+                cmds.quit()
+            }
+            let _ = secretd.tray.take_state_dirty()
+            sync_snapshot_and_tray(mut s, controller)
+        }
+        .QuitApp => cmds.quit()
+        .CloseMain => {
+            clear_sensitive(mut s)
+            s.main_open = false
+            s.raise_main = false
+        }
+        .CloseRequest => {
+            dismiss_oldest_request(s.snapshot, controller)
+            sync_snapshot_and_tray(mut s, controller)
+        }
+        .SwitchTab { tab } => {
+            if tab is .Grants && !(s.tab is .Grants) {
+                s.last_grant_prune_ms = 0u64
+            }
+            s.tab = tab
+        }
+        .FocusField { id } => cmds.focus(id)
+        .AuthPasswordChanged { change } => s.auth_password.apply_change(change)
+        .ToggleAuthPasswordReveal => s.auth_password.toggle_revealed()
+        .AuthConfirmChanged { change } => s.auth_confirm.apply_change(change)
+        .ToggleAuthConfirmReveal => s.auth_confirm.toggle_revealed()
+        .SubmitAuth => {
+            let creating = !s.snapshot.vault_exists
+            s.auth_error = .None
+            let pw = s.auth_password.text()
+            if creating && pw != s.auth_confirm.text() {
+                s.auth_error = .Some("Passwords do not match")
+                return
+            }
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    if creating { c.create_vault(pw)? } else { c.unlock(pw)? }
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            match err_opt {
+                .None => {
+                    s.auth_password.clear()
+                    s.auth_confirm.clear()
+                    sync_snapshot_and_tray(mut s, controller)
+                }
+                .Some(err) => s.auth_error = .Some(err)
+            }
+        }
+        .LockVault => {
+            clear_sensitive(mut s)
+            std.sync.Shared.with_mutex(controller, { mut c => c.lock() })
+            sync_snapshot_and_tray(mut s, controller)
+        }
+        .SearchChanged { value } => s.search = move value
+        .OpenNewSecret => {
+            s.secret_name = ""
+            s.secret_value = ""
+            s.form_error = .None
+            s.modal = .Secret { original_name: .None }
+        }
+        .OpenEditSecret { name } => {
+            let val_res = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    Result<str, str>.Ok(c.reveal_secret(name)?)
+                } catch {
+                    secretd.vault.VaultError { message } => .Err(message)
+                }
+            })
+            match val_res {
+                .Ok(val) => {
+                    s.secret_name = name.clone()
+                    s.secret_value = move val
+                    s.form_error = .None
+                    s.modal = .Secret { original_name: .Some(move name) }
+                }
+                .Err(err) => set_toast(mut s, err, true)
+            }
+        }
+        .SecretNameChanged { value } => s.secret_name = move value
+        .SecretValueChanged { value } => s.secret_value = move value
+        .SaveSecret => {
+            let orig = match s.modal {
+                .Secret { original_name } => original_name.clone()
+                _ => return
+            }
+            let sn = s.secret_name.clone()
+            let sv = s.secret_value.clone()
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    c.save_secret(sn, sv, orig)?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            match err_opt {
+                .None => {
+                    s.secret_name = ""
+                    s.secret_value = ""
+                    s.modal = .None
+                    s.revealed_name = .None
+                    s.revealed_value = ""
+                    s.form_error = .None
+                    set_toast(mut s, "Saved securely", false)
+                    sync_snapshot_and_tray(mut s, controller)
+                }
+                .Some(err) => s.form_error = .Some(err)
+            }
+        }
+        .ToggleReveal { name } => {
+            let same = match s.revealed_name {
+                .Some(rn) => rn == name
+                .None => false
+            }
+            if same {
+                s.revealed_name = .None
+                s.revealed_value = ""
+            } else {
+                let val_res = std.sync.Shared.with_mutex(controller, { mut c =>
+                    try {
+                        Result<str, str>.Ok(c.reveal_secret(name)?)
+                    } catch {
+                        secretd.vault.VaultError { message } => .Err(message)
+                    }
+                })
+                match val_res {
+                    .Ok(val) => {
+                        s.revealed_name = .Some(move name)
+                        s.revealed_value = move val
+                    }
+                    .Err(err) => set_toast(mut s, err, true)
+                }
+            }
+        }
+        .OpenDeleteSecret { name } => {
+            s.form_error = .None
+            s.modal = .Delete { name: move name }
+        }
+        .ConfirmDeleteSecret { name } => {
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    c.delete_secret(name)?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            match err_opt {
+                .None => {
+                    s.modal = .None
+                    s.revealed_name = .None
+                    s.revealed_value = ""
+                    set_toast(mut s, "Credential deleted", false)
+                    sync_snapshot_and_tray(mut s, controller)
+                }
+                .Some(err) => set_toast(mut s, err, true)
+            }
+        }
+        .OpenPasswordModal => {
+            s.new_password.clear()
+            s.confirm_password.clear()
+            s.form_error = .None
+            s.modal = .Password
+        }
+        .NewPasswordChanged { change } => s.new_password.apply_change(change)
+        .ToggleNewPasswordReveal => s.new_password.toggle_revealed()
+        .ConfirmPasswordChanged { change } => s.confirm_password.apply_change(change)
+        .ToggleConfirmPasswordReveal => s.confirm_password.toggle_revealed()
+        .SavePassword => {
+            let pw = s.new_password.text()
+            if pw != s.confirm_password.text() {
+                s.form_error = .Some("Passwords do not match")
+                return
+            }
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    c.change_password(pw)?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            match err_opt {
+                .None => {
+                    s.new_password.clear()
+                    s.confirm_password.clear()
+                    s.modal = .None
+                    s.form_error = .None
+                    set_toast(mut s, "Password changed", false)
+                }
+                .Some(err) => s.form_error = .Some(err)
+            }
+        }
+        .OpenAwsConnection => {
+            match s.snapshot.aws {
+                .Some(aws) => {
+                    s.aws_start_url = aws.configuration.start_url.clone()
+                    s.aws_region = aws.configuration.sso_region.clone()
+                }
+                .None => {
+                    s.aws_start_url = ""
+                    s.aws_region = ""
+                }
+            }
+            s.form_error = .None
+            s.modal = .AwsConnection
+        }
+        .AwsStartUrlChanged { value } => s.aws_start_url = move value
+        .AwsRegionChanged { value } => s.aws_region = move value
+        .SaveAwsConnection => {
+            let url = s.aws_start_url.trim()
+            let reg = s.aws_region.trim()
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    c.save_aws_connection(url, reg)?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            match err_opt {
+                .None => {
+                    s.modal = .None
+                    s.form_error = .None
+                    let _ = aws_login_tx.try_send(1u8)
+                    set_toast(mut s, "AWS connection saved; sign in to continue", false)
+                    sync_snapshot_and_tray(mut s, controller)
+                }
+                .Some(err) => s.form_error = .Some(err)
+            }
+        }
+        .RefreshAws => {
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    let _ = c.preview_aws_login()?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            match err_opt {
+                .None => {
+                    let _ = aws_login_tx.try_send(1u8)
+                    set_toast(mut s, "Refreshing AWS session and accounts", false)
+                }
+                .Some(err) => set_toast(mut s, err, true)
+            }
+        }
+        .OpenAwsLoginUrl { url } => {
+            let open_err: Option<str> = try {
+                ui.desktop.Host.open_url(url)?
+                Option<str>.None
+            } catch {
+                ui.desktop.Error.Failed { message } => .Some(message)
+                ui.desktop.Error.Unsupported {} => .Some("Opening browser URLs is unsupported on this platform")
+                ui.desktop.Error.InvalidUrl { message } => .Some(message)
+                ui.desktop.Error.InvalidInput { message } => .Some(message)
+            }
+            if open_err is .Some(err_msg) {
+                set_toast(mut s, err_msg, true)
+            }
+        }
+        .OpenAwsAliases => {
+            let .Some(aws) = s.snapshot.aws else { return }
+            let drafts: Vec<AwsAliasDraft> = []
+            let used = Set.new<str>()
+            for acct in aws.discovered_accounts {
+                let existing: Option<secretd.aws.AwsTarget> = .None
+                for t in aws.configuration.targets {
+                    if t.account_id == acct.account_id {
+                        existing = .Some(t.clone())
+                        break
+                    }
+                }
+                let profile = match existing {
+                    .Some(t) => t.profile.clone()
+                    .None => suggested_alias(acct.account_name, acct.account_id)
+                }
+                if !used.insert(profile.clone()) {
+                    let suffix = if acct.account_id.len() >= 12u64 { acct.account_id[8..12].clone() } else { acct.account_id.clone() }
+                    profile = "$profile-$suffix"
+                    let _ = used.insert(profile.clone())
+                }
+                let ro = match existing {
+                    .Some(t) => t.read_only_role.clone()
+                    .None => suggested_role(acct.roles.view_of(), .ReadOnly)
+                }
+                let ad = match existing {
+                    .Some(t) => t.admin_role.clone()
+                    .None => suggested_role(acct.roles.view_of(), .Admin)
+                }
+                let r = match existing {
+                    .Some(t) => t.r#region.clone()
+                    .None => ""
+                }
+                drafts.push(AwsAliasDraft {
+                    account_id: acct.account_id.clone()
+                    account_name: acct.account_name.clone()
+                    email_address: acct.email_address.clone()
+                    roles: acct.roles.clone()
+                    profile
+                    read_only_role: ro
+                    admin_role: ad
+                    r#region: r
+                })
+            }
+            s.aws_aliases = move drafts
+            s.form_error = .None
+            s.modal = .AwsAliases
+        }
+        .AwsAliasProfileChanged { index, value } => {
+            if index < s.aws_aliases.len() { s.aws_aliases[index].profile = move value }
+        }
+        .AwsAliasReadRoleChanged { index, value } => {
+            if index < s.aws_aliases.len() { s.aws_aliases[index].read_only_role = move value }
+        }
+        .AwsAliasAdminRoleChanged { index, value } => {
+            if index < s.aws_aliases.len() { s.aws_aliases[index].admin_role = move value }
+        }
+        .SaveAwsAliases => {
+            let .Some(aws) = s.snapshot.aws else {
+                s.form_error = .Some("AWS connection is no longer available")
+                return
+            }
+            let targets: Vec<secretd.aws.AwsTarget> = []
+            for draft in s.aws_aliases {
+                let profile = draft.profile.trim()
+                if profile.is_empty() { continue }
+                if !draft.roles.contains(draft.read_only_role) {
+                    s.form_error = .Some("Select a read-only role for '$profile'")
+                    return
+                }
+                if !draft.roles.contains(draft.admin_role) {
+                    s.form_error = .Some("Select an admin role for '$profile'")
+                    return
+                }
+                targets.push(secretd.aws.AwsTarget {
+                    profile
+                    account_id: draft.account_id.clone()
+                    read_only_role: draft.read_only_role.clone()
+                    admin_role: draft.admin_role.clone()
+                    r#region: draft.r#region.clone()
+                })
+            }
+            if targets.is_empty() {
+                s.form_error = .Some("Assign an alias to at least one AWS account")
+                return
+            }
+            let start_url = aws.configuration.start_url.clone()
+            let sso_region = aws.configuration.sso_region.clone()
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    c.save_aws_configuration(secretd.aws.AwsConfiguration {
+                        start_url
+                        sso_region
+                        targets
+                    })?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            match err_opt {
+                .None => {
+                    s.aws_aliases.clear()
+                    s.modal = .None
+                    s.form_error = .None
+                    set_toast(mut s, "AWS profile aliases saved", false)
+                    sync_snapshot_and_tray(mut s, controller)
+                }
+                .Some(err) => s.form_error = .Some(err)
+            }
+        }
+        .CloseModal => {
+            if s.modal is .Secret { .. } {
+                s.secret_name = ""
+                s.secret_value = ""
+            }
+            if s.modal is .Password {
+                s.new_password.clear()
+                s.confirm_password.clear()
+            }
+            s.aws_aliases.clear()
+            s.modal = .None
+            s.form_error = .None
+        }
+        .ExtendGrant { id, is_aws } => {
+            std.sync.Shared.with_mutex(controller, { mut c =>
+                if is_aws { c.extend_aws_grant(id) } else { c.extend_grant(id) }
+            })
+            sync_snapshot_and_tray(mut s, controller)
+        }
+        .RevokeGrant { id, is_aws } => {
+            std.sync.Shared.with_mutex(controller, { mut c =>
+                if is_aws { c.revoke_aws_grant(id) } else { c.revoke_grant(id) }
+            })
+            sync_snapshot_and_tray(mut s, controller)
+        }
+        .SwitchAwsGrantLevel { id, level } => {
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    c.set_aws_grant_level(id, level)?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            match err_opt {
+                .None => set_toast(mut s, "AWS grant switched to ${level.label()}", false)
+                .Some(err) => set_toast(mut s, err, true)
+            }
+            sync_snapshot_and_tray(mut s, controller)
+        }
+        .UnblockAwsDenial { id } => {
+            std.sync.Shared.with_mutex(controller, { mut c => c.revoke_aws_denial(id) })
+            sync_snapshot_and_tray(mut s, controller)
+        }
+        .SelectGrantProcess { request_id, process } => {
+            s.grant_process_choices.insert(move request_id, move process)
+        }
+        .RespondSecret { id, decision } => {
+            let tree_opt: Option<Vec<secretd.process.ProcessIdentity>> = find_pending_secret_tree(s.snapshot, id)
+            let proc_opt: Option<secretd.process.ProcessIdentity> = if decision is .Temporary {
+                match tree_opt {
+                    .Some(tree) => selected_grant_process(s, id, tree.view_of())
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let seconds: Option<u64> = if decision is .Temporary {
+                .Some(secretd.grants.DEFAULT_GRANT_SECONDS)
+            } else {
+                .None
+            }
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    c.respond(id, decision, seconds, proc_opt)?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            if err_opt is .None {
+                let _ = s.grant_process_choices.remove(id)
+            }
+            s.request_error = err_opt
+            sync_snapshot_and_tray(mut s, controller)
+        }
+        .RespondAws { id, level } => {
+            let tree_opt: Option<Vec<secretd.process.ProcessIdentity>> = find_pending_aws_tree(s.snapshot, id)
+            let proc_opt: Option<secretd.process.ProcessIdentity> = match tree_opt {
+                .Some(tree) => selected_grant_process(s, id, tree.view_of())
+                .None => .None
+            }
+            let err_opt = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    c.respond_aws(id, level, proc_opt, .Some(secretd.grants.DEFAULT_GRANT_SECONDS))?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            if err_opt is .None {
+                let _ = s.grant_process_choices.remove(id)
+            }
+            s.request_error = err_opt
+            sync_snapshot_and_tray(mut s, controller)
+        }
+        .OpenMainFromRequest => {
+            if s.main_open {
+                s.raise_main = true
+            } else {
+                s.main_open = true
+            }
+        }
+    }
+}
+
+priv fn should_show_aws_first(snapshot: secretd.controller.AppSnapshot) -> bool {
+    if !snapshot.pending_aws.is_empty() && !snapshot.pending.is_empty() {
+        snapshot.pending_aws[0].requested_at <= snapshot.pending[0].requested_at
+    } else {
+        !snapshot.pending_aws.is_empty()
+    }
+}
+
+priv fn dismiss_oldest_request(
+    snapshot: secretd.controller.AppSnapshot,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+) needs { std.sys.Clock, std.sys.Random } {
+    if should_show_aws_first(snapshot) {
+        if !snapshot.pending_aws.is_empty() {
+            let id = snapshot.pending_aws[0].id.clone()
+            std.sync.Shared.with_mutex(controller, { mut c =>
+                let _ = try { c.dismiss_aws_request(id)?; true } catch { secretd.vault.VaultError { .. } => false }
+            })
+        }
+    } else if !snapshot.pending.is_empty() {
+        let id = snapshot.pending[0].id.clone()
+        std.sync.Shared.with_mutex(controller, { mut c =>
+            let _ = try { c.respond(id, .Deny, .None, .None)?; true } catch { secretd.vault.VaultError { .. } => false }
+        })
+    }
+}
+
+priv fn find_pending_secret_tree(snapshot: secretd.controller.AppSnapshot, id: str) -> Option<Vec<secretd.process.ProcessIdentity>> {
+    for r in snapshot.pending {
+        if r.id == id { return .Some(r.process_tree.clone()) }
+    }
+    .None
+}
+
+priv fn find_pending_aws_tree(snapshot: secretd.controller.AppSnapshot, id: str) -> Option<Vec<secretd.process.ProcessIdentity>> {
+    for r in snapshot.pending_aws {
+        if r.id == id { return .Some(r.process_tree.clone()) }
+    }
+    .None
+}
+
+priv fn selected_grant_process(
+    s: UiState,
+    request_id: str,
+    process_tree: [secretd.process.ProcessIdentity],
+) -> Option<secretd.process.ProcessIdentity> {
+    if s.grant_process_choices.lookup(request_id) is .Some(choice) {
+        for p in process_tree {
+            if secretd.process.same_process(choice, p) {
+                return .Some(choice)
+            }
+        }
+    }
+    default_grant_process(process_tree)
+}
+
+pub fn default_grant_process(process_tree: [secretd.process.ProcessIdentity]) -> Option<secretd.process.ProcessIdentity> {
+    for p in process_tree {
+        if !secretd.process.is_launchd_process(p) {
+            return .Some(p.clone())
+        }
+    }
+    if !process_tree.is_empty() {
+        .Some(process_tree[0].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed {} => s.clone() }
+}
+
+priv fn last_segment(s: str) -> str {
+    let parts = s.split("/")
+    if parts.is_empty() { return s.clone() }
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() { s.clone() } else { last }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') {
+            i += 1u64
+        }
+        let start = i
+        while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\n' && s.byte(i) != '\r' {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+pub fn compact_process_label(process: secretd.process.ProcessIdentity) -> str {
+    let cmd = process.command.trim()
+    let source = if cmd.is_empty() { process.executable.trim() } else { cmd }
+    let parts = split_ws(source)
+    if parts.is_empty() { return source }
+    let label = last_segment(parts[0])
+    let i: u64 = 1
+    while i < parts.len() && i <= 2u64 {
+        let arg = last_segment(parts[i])
+        if label.len() + arg.len() + 1u64 > 42u64 {
+            label.push(" …")
+            return label
+        }
+        label.push(" ")
+        label.push(arg)
+        i += 1u64
+    }
+    if parts.len() > 3u64 {
+        label.push(" …")
+    }
+    label
+}
+
+pub fn suggested_alias(account_name: str, account_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = true
+    let i: u64 = 0
+    while i < account_name.len() {
+        let b = account_name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+        i += 1u64
+    }
+    let suffix = if account_id.len() >= 12u64 { account_id[8..12].clone() } else { account_id.clone() }
+    let raw_opt: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed {} => .None
+    }
+    match raw_opt {
+        .Some(raw) => {
+            let alias = if raw.ends_with("-") { raw[0..raw.len() - 1u64].clone() } else { raw.clone() }
+            if alias.is_empty() { "account-$suffix" } else { alias }
+        }
+        .None => "account-$suffix"
+    }
+}
+
+pub fn suggested_role(roles: [str], level: secretd.aws.AwsAccessLevel) -> str {
+    let keywords: Vec<str> = match level {
+        .ReadOnly => ["readonly", "read-only", "viewonly", "view-only", "viewer", "audit"]
+        .Admin => ["administrator", "admin"]
+    }
+    for role in roles {
+        let lower = ascii_lower(role)
+        for kw in keywords {
+            if lower.contains(kw) {
+                return role.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn div_ceil(a: u64, b: u64) -> u64 {
+    if a == 0u64 { 0u64 } else { (a - 1u64) / b + 1u64 }
+}
+
+priv fn duration_until(timestamp_ms: u64, now_ms: u64) -> str {
+    let seconds = div_ceil(secretd.grants.saturating_sub_u64(timestamp_ms, now_ms), 1_000u64)
+    if seconds >= 60u64 {
+        "${div_ceil(seconds, 60u64)}m"
+    } else {
+        "${seconds}s"
+    }
+}
+
+priv fn duration_until_seconds(timestamp_s: u64, now_s: u64) -> str {
+    let seconds = secretd.grants.saturating_sub_u64(timestamp_s, now_s)
+    if seconds >= 60u64 {
+        "${div_ceil(seconds, 60u64)}m"
+    } else {
+        "${seconds}s"
+    }
+}
+
+priv fn duration_since(timestamp_ms: u64, now_ms: u64) -> str {
+    let seconds = div_ceil(secretd.grants.saturating_sub_u64(now_ms, timestamp_ms), 1_000u64)
+    if seconds < 10u64 {
+        "just now"
+    } else if seconds < 60u64 {
+        "${seconds}s ago"
+    } else {
+        "${seconds / 60u64}m ago"
+    }
+}
+
+priv fn audit_label(action: secretd.controller.AuditAction) -> str {
+    match action {
+        .AllowedOnce => "Allowed once"
+        .GrantedTemporarily => "Access granted"
+        .AutoGranted => "Automatically released"
+        .Denied => "Request denied"
+        .TimedOut => "Request timed out"
+        .Revoked => "Access revoked"
+        .Unblocked => "Block removed"
+        .AwsAccessChanged { level: .Admin } => "Switched to admin"
+        .AwsAccessChanged { level: .ReadOnly } => "Switched to read-only"
+    }
+}
+
+priv fn mock_ui_proc(pid: u32, executable: str) -> secretd.process.ProcessIdentity {
+    secretd.process.ProcessIdentity {
+        pid
+        ppid: if pid > 0u32 { pid - 1u32 } else { 0u32 }
+        started_at: "started-$pid"
+        executable: executable.clone()
+        command: executable.clone()
+    }
+}
+
+test "account names become safe profile aliases" {
+    assert suggested_alias("Pre Prod", "123456789012") == "pre-prod"
+    assert suggested_alias("!!!", "123456789012") == "account-9012"
+}
+
+test "discovered roles are suggested by access level" {
+    let roles = ["ViewOnlyAccess", "AdministratorAccess"]
+    assert suggested_role(roles, .ReadOnly) == "ViewOnlyAccess"
+    assert suggested_role(roles, .Admin) == "AdministratorAccess"
+}
+
+test "grant boundary defaults to the requester not its ancestor" {
+    let requester = mock_ui_proc(30u32, "/usr/local/bin/aws")
+    let shell = mock_ui_proc(20u32, "/bin/zsh")
+    let launchd = mock_ui_proc(1u32, "/sbin/launchd")
+    assert default_grant_process([requester.clone(), shell, launchd]) == .Some(requester)
+}
+
+test "process labels show the program and compact arguments" {
+    let exe = "/opt/homebrew/Cellar/python@3.14/3.14.6/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python"
+    let python = secretd.process.ProcessIdentity {
+        pid: 30u32
+        ppid: 29u32
+        started_at: "started-30"
+        executable: exe.clone()
+        command: "$exe /opt/homebrew/bin/aws s3 ls"
+    }
+    assert compact_process_label(python) == "Python aws s3 …"
+}
+
+test "password field masks utf8 text and maps selections and edits" {
+    let pf = PasswordField.new()
+    pf.apply_change(ui.FieldChange {
+        operation: .Type
+        selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+        text: "päss"
+    })
+    assert pf.text() == "päss"
+    assert pf.masked.value == "••••"
+    assert pf.masked.value.len() == 12u64
+    assert pf.real.selection.caret == 5u64
+    assert pf.masked.selection.caret == 12u64
+
+    let rev_before_select = pf.masked.rev
+    pf.apply_change(ui.FieldChange {
+        operation: .Select
+        selection: ui.FieldSelection { anchor: 3u64, caret: 6u64 }
+    })
+    assert pf.masked.rev == rev_before_select
+    assert pf.real.selection.anchor == 1u64
+    assert pf.real.selection.caret == 3u64
+    assert pf.masked.selection.anchor == 3u64
+    assert pf.masked.selection.caret == 6u64
+
+    pf.apply_change(ui.FieldChange {
+        operation: .Type
+        selection: ui.FieldSelection { anchor: 3u64, caret: 6u64 }
+        text: "a"
+    })
+    assert pf.text() == "pass"
+    assert pf.masked.value == "••••"
+    assert pf.masked.value.len() == 12u64
+
+    pf.apply_change(ui.FieldChange {
+        operation: .Backspace
+        selection: ui.FieldSelection { anchor: 6u64, caret: 6u64 }
+    })
+    assert pf.text() == "pss"
+    assert pf.masked.value == "•••"
+
+    pf.apply_change(ui.FieldChange {
+        operation: .ForwardDelete
+        selection: ui.FieldSelection { anchor: 3u64, caret: 3u64 }
+    })
+    assert pf.text() == "ps"
+    assert pf.masked.value == "••"
+
+    pf.apply_change(ui.FieldChange {
+        operation: .Cut
+        selection: ui.FieldSelection { anchor: 0u64, caret: 3u64 }
+    })
+    assert pf.text() == "s"
+    assert pf.masked.value == "•"
+
+    pf.toggle_revealed()
+    assert pf.revealed
+    pf.apply_change(ui.FieldChange {
+        operation: .Type
+        selection: ui.FieldSelection { anchor: 1u64, caret: 1u64 }
+        text: "!"
+    })
+    assert pf.text() == "s!"
+
+    pf.toggle_revealed()
+    assert !pf.revealed
+    assert pf.masked.value == "••"
+    assert pf.masked.selection.caret == 6u64
+
+    pf.clear()
+    assert pf.text() == ""
+    assert pf.masked.value == ""
+    assert !pf.revealed
+}
+
+priv fn mock_unlocked_snapshot() -> secretd.controller.AppSnapshot {
+    secretd.controller.AppSnapshot {
+        vault_exists: true
+        unlocked: true
+        secrets: []
+        pending: []
+        pending_aws: []
+        grants: []
+        aws_grants: []
+        aws_denials: []
+        audit: []
+        max_grant_seconds: secretd.grants.DEFAULT_GRANT_SECONDS
+        aws: .None
+        aws_login: .Idle
+    }
+}
+
+test "modal closes on backdrop click and escape but not inside click" {
+    let state = UiState {
+        main_open: true
+        wake_fd: -1i32
+        snapshot: mock_unlocked_snapshot()
+        modal: .AwsConnection
+    }
+    let scene = ui.Scene.open<Msg>(512u64, MAIN_WINDOW_W, MAIN_WINDOW_H)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(
+        state,
+        mut shell,
+        text,
+        { s, mut v => draw_main_window(s, mut v) },
+    )
+    scene.input_with(
+        mut state,
+        .Down { x: 480.0, y: 330.0 },
+        { s, mut v => draw_main_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .CloseModal => s.modal = .None
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    scene.input_with(
+        mut state,
+        .Up { x: 480.0, y: 330.0 },
+        { s, mut v => draw_main_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .CloseModal => s.modal = .None
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    assert !(state.modal is .None)
+
+    scene.input_with(
+        mut state,
+        .Down { x: 20.0, y: 20.0 },
+        { s, mut v => draw_main_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .CloseModal => s.modal = .None
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    scene.input_with(
+        mut state,
+        .Up { x: 20.0, y: 20.0 },
+        { s, mut v => draw_main_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .CloseModal => s.modal = .None
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    assert state.modal is .None
+
+    state.modal = .AwsConnection
+    scene.invalidate()
+    let _ = scene.step_outline_with(
+        state,
+        mut shell,
+        text,
+        { s, mut v => draw_main_window(s, mut v) },
+    )
+    scene.input_with(
+        mut state,
+        .Key { key: .Escape },
+        { s, mut v => draw_main_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .CloseModal => s.modal = .None
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    assert state.modal is .None
+}
+
+test "request popup dismisses on escape" {
+    let proc = mock_ui_proc(42u32, "/opt/homebrew/bin/aws")
+    let snap = mock_unlocked_snapshot()
+    snap.pending_aws.push(secretd.controller.PendingAwsCredentialRequest {
+        id: "req-1"
+        profile: "dev"
+        verified: true
+        process_tree: [proc.clone(), mock_ui_proc(10u32, "/bin/zsh")]
+        origin: proc
+        requested_at: 1_000u64
+    })
+    let state = UiState {
+        main_open: false
+        wake_fd: -1i32
+        snapshot: move snap
+    }
+    let scene = ui.Scene.open<Msg>(512u64, REQUEST_WINDOW_W, REQUEST_WINDOW_H)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(
+        state,
+        mut shell,
+        text,
+        { s, mut v => draw_request_window(s, mut v) },
+    )
+    scene.input_with(
+        mut state,
+        .Key { key: .Escape },
+        { s, mut v => draw_request_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .CloseRequest => s.snapshot.pending_aws.clear()
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    assert state.snapshot.pending_aws.is_empty()
+}
+
+test "main window sidebar shortcuts switch tabs" {
+    let state = UiState {
+        main_open: true
+        wake_fd: -1i32
+        snapshot: mock_unlocked_snapshot()
+    }
+    let scene = ui.Scene.open<Msg>(512u64, MAIN_WINDOW_W, MAIN_WINDOW_H)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(
+        state,
+        mut shell,
+        text,
+        { s, mut v => draw_main_window(s, mut v) },
+    )
+    scene.input_with(
+        mut state,
+        .Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } },
+        { s, mut v => draw_main_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .SwitchTab { tab } => s.tab = tab
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    assert state.tab == .Aws
+    scene.input_with(
+        mut state,
+        .Key { key: .Char { ch: '3' }, mods: ui.Mods { cmd: true } },
+        { s, mut v => draw_main_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .SwitchTab { tab } => s.tab = tab
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    assert state.tab == .Grants
+    scene.input_with(
+        mut state,
+        .Key { key: .Char { ch: '4' }, mods: ui.Mods { cmd: true } },
+        { s, mut v => draw_main_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .SwitchTab { tab } => s.tab = tab
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    assert state.tab == .Activity
+    scene.input_with(
+        mut state,
+        .Key { key: .Char { ch: '1' }, mods: ui.Mods { cmd: true } },
+        { s, mut v => draw_main_window(s, mut v) },
+        { mut s, move msg, move cmds =>
+            match move msg {
+                .SwitchTab { tab } => s.tab = tab
+                _ => {}
+            }
+            move cmds
+        },
+    )
+    assert state.tab == .Secrets
+}
+
+test "main window unloads to tray on close and reopens cleanly" {
+    provide { ui.WindowHost } {
+        let state = UiState {
+            main_open: true
+            wake_fd: -1i32
+            snapshot: mock_unlocked_snapshot()
+            revealed_name: .Some("api/key")
+            revealed_value: "secret"
+        }
+        state.auth_password.apply_change(ui.FieldChange {
+            operation: .Type
+            selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+            text: "hunter2"
+        })
+        let runner = ui.app.Runner.open_headless<WinId, Msg>()
+        defer runner.close()
+        runner.set_quit_policy(.Explicit)
+        runner.set_idle_wait_ms(1u64)
+
+        let running = runner.next(
+            mut state,
+            { s, mut sh => declare_shell(s, mut sh) },
+            { id, s, mut v => draw_window(id, s, mut v) },
+            { mut s, move msg, mut cmds =>
+                match move msg {
+                    .MainWindowChanged { w, h } => {
+                        if w >= 740.0 && h >= 520.0 {
+                            s.main_size = ui.app.Size { w, h }
+                        }
+                    }
+                    .CloseMain => {
+                        clear_sensitive(mut s)
+                        s.main_open = false
+                        s.raise_main = false
+                    }
+                    .QuitApp => cmds.quit()
+                    _ => {}
+                }
+            },
+        )
+        assert running
+        assert !runner.should_exit()
+        assert runner.open_count() == 1u64
+
+        // Simulate window resize (EV_RESIZE encodes 1/16 pt fixed-point) to verify main_size survives unload/reopen.
+        let _ = runner.with_window(.Main, { w =>
+            let _ = w.post_event(ui.engine.EV_RESIZE, 0u32, 1040i32 * 16i32, 720i32 * 16i32)
+        })
+        running = runner.next(
+            mut state,
+            { s, mut sh => declare_shell(s, mut sh) },
+            { id, s, mut v => draw_window(id, s, mut v) },
+            { mut s, move msg, mut cmds =>
+                match move msg {
+                    .MainWindowChanged { w, h } => {
+                        if w >= 740.0 && h >= 520.0 {
+                            s.main_size = ui.app.Size { w, h }
+                        }
+                    }
+                    .CloseMain => {
+                        clear_sensitive(mut s)
+                        s.main_open = false
+                        s.raise_main = false
+                    }
+                    .QuitApp => cmds.quit()
+                    _ => {}
+                }
+            },
+        )
+        assert running
+        assert state.main_size == ui.app.Size { w: 1040.0, h: 720.0 }
+
+        let posted = runner.with_window(.Main, { w =>
+            let _ = w.post_event(ui.engine.EV_QUIT, 0u32, 0i32, 0i32)
+        })
+        assert posted
+
+        running = runner.next(
+            mut state,
+            { s, mut sh => declare_shell(s, mut sh) },
+            { id, s, mut v => draw_window(id, s, mut v) },
+            { mut s, move msg, mut cmds =>
+                match move msg {
+                    .MainWindowChanged { w, h } => {
+                        if w >= 740.0 && h >= 520.0 {
+                            s.main_size = ui.app.Size { w, h }
+                        }
+                    }
+                    .CloseMain => {
+                        clear_sensitive(mut s)
+                        s.main_open = false
+                        s.raise_main = false
+                    }
+                    .QuitApp => cmds.quit()
+                    _ => {}
+                }
+            },
+        )
+        assert running
+        running = runner.next(
+            mut state,
+            { s, mut sh => declare_shell(s, mut sh) },
+            { id, s, mut v => draw_window(id, s, mut v) },
+            { mut s, move msg, mut cmds =>
+                match move msg {
+                    .MainWindowChanged { w, h } => {
+                        if w >= 740.0 && h >= 520.0 {
+                            s.main_size = ui.app.Size { w, h }
+                        }
+                    }
+                    .CloseMain => {
+                        clear_sensitive(mut s)
+                        s.main_open = false
+                        s.raise_main = false
+                    }
+                    .QuitApp => cmds.quit()
+                    _ => {}
+                }
+            },
+        )
+        assert running
+        assert !runner.should_exit()
+        assert !state.main_open
+        assert runner.open_count() == 0u64
+        assert state.auth_password.text() == ""
+        assert state.revealed_name is .None
+        assert state.revealed_value == ""
+
+        // Idle turn with 0 windows open stays alive.
+        running = runner.next(
+            mut state,
+            { s, mut sh => declare_shell(s, mut sh) },
+            { id, s, mut v => draw_window(id, s, mut v) },
+            { mut s, move msg, mut cmds =>
+                match move msg {
+                    .MainWindowChanged { w, h } => {
+                        if w >= 740.0 && h >= 520.0 {
+                            s.main_size = ui.app.Size { w, h }
+                        }
+                    }
+                    .CloseMain => {
+                        clear_sensitive(mut s)
+                        s.main_open = false
+                        s.raise_main = false
+                    }
+                    .QuitApp => cmds.quit()
+                    _ => {}
+                }
+            },
+        )
+        assert running
+        assert !runner.should_exit()
+        assert runner.open_count() == 0u64
+
+        // Reopen restores the saved size.
+        state.main_open = true
+        running = runner.next(
+            mut state,
+            { s, mut sh => declare_shell(s, mut sh) },
+            { id, s, mut v => draw_window(id, s, mut v) },
+            { mut s, move msg, mut cmds =>
+                match move msg {
+                    .MainWindowChanged { w, h } => {
+                        if w >= 740.0 && h >= 520.0 {
+                            s.main_size = ui.app.Size { w, h }
+                        }
+                    }
+                    .CloseMain => {
+                        clear_sensitive(mut s)
+                        s.main_open = false
+                        s.raise_main = false
+                    }
+                    .QuitApp => cmds.quit()
+                    _ => {}
+                }
+            },
+        )
+        assert running
+        assert state.main_open
+        assert runner.open_count() == 1u64
+        assert state.main_size == ui.app.Size { w: 1040.0, h: 720.0 }
+
+        state.raise_main = true
+        running = runner.next(
+            mut state,
+            { s, mut sh =>
+                declare_shell(s, mut sh)
+                if s.raise_main {
+                    sh.every("test_quit", std.time.millis(1i64), .QuitApp)
+                }
+            },
+            { id, s, mut v => draw_window(id, s, mut v) },
+            { mut s, move msg, mut cmds =>
+                match move msg {
+                    .MainWindowChanged { w, h } => {
+                        if w >= 740.0 && h >= 520.0 {
+                            s.main_size = ui.app.Size { w, h }
+                        }
+                    }
+                    .CloseMain => {
+                        clear_sensitive(mut s)
+                        s.main_open = false
+                        s.raise_main = false
+                    }
+                    .QuitApp => cmds.quit()
+                    _ => {}
+                }
+            },
+        )
+        assert !running
+        assert runner.should_exit()
+    }
+}

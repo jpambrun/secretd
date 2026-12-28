@@ -1,0 +1,801 @@
+namespace secretd.ipc
+
+priv const MAX_REQUEST_BYTES: u64 = 16u64 * 1024u64
+priv const MAX_RESPONSE_BYTES: u64 = 1024u64 * 1024u64
+priv const REQUEST_TIMEOUT_MS: u64 = 2u64 * 60u64 * 1_000u64
+priv const AWS_REQUEST_TIMEOUT_MS: u64 = 10u64 * 60u64 * 1_000u64
+priv const CLIENT_RESPONSE_TIMEOUT_MS: u64 = 25u64 * 60u64 * 1_000u64
+priv const MAX_CONNECTIONS: u64 = 64u64
+priv const WORKER_COUNT: u64 = 16u64
+
+@derive(Eq, Show)
+pub struct IpcError {
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EndpointFile {
+    pub version: u8
+    pub host: str
+    pub port: u16
+    pub token: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClientRequest {
+    pub version: u8
+    pub token: str
+    pub action: str
+    @std.Json(omit_empty)
+    pub secret: Option<str> = .None
+    @std.Json(omit_empty)
+    pub profile: Option<str> = .None
+    pub pid: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClientResponse {
+    pub ok: bool
+    @std.Json(omit_empty)
+    pub value: Option<str> = .None
+    @std.Json(omit_empty)
+    pub error: Option<str> = .None
+}
+
+pub fn constant_time_equal(left: str, right: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(left), std.bytes.of_str(right))
+}
+
+pub fn get_secret(runtime_path: str, secret: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } fails { IpcError } {
+    send_client_request(runtime_path, "get", .Some(secret.clone()), .None)?
+}
+
+pub fn get_aws_credentials(runtime_path: str, profile: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } fails { IpcError } {
+    send_client_request(runtime_path, "aws-credentials", .None, .Some(profile.clone()))?
+}
+
+pub fn start_aws_login(runtime_path: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } fails { IpcError } {
+    send_client_request(runtime_path, "aws-login", .None, .None)?
+}
+
+priv fn send_client_request(
+    runtime_path: str,
+    action: str,
+    secret: Option<str>,
+    profile: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } fails { IpcError } {
+    let text = try {
+        std.sys.Fs.read_text(runtime_path)?
+    } catch {
+        std.sys.IoError { .. } => fail IpcError { message: "secretd desktop is not running" }
+        std.Malformed {} => fail IpcError { message: "secretd runtime file is invalid" }
+    }
+    let endpoint = try {
+        std.json.decode<EndpointFile>(text)?
+    } catch {
+        std.json.Bad { .. } => fail IpcError { message: "secretd runtime file is invalid" }
+    }
+    if endpoint.version != 1u8 || endpoint.host != "127.0.0.1" || endpoint.token.is_empty() {
+        fail IpcError { message: "secretd runtime file is invalid" }
+    }
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        port: endpoint.port
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { .. } => fail IpcError { message: "Could not connect to secretd" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let req = ClientRequest {
+        version: 1u8
+        token: endpoint.token
+        action: action.clone()
+        secret: secret.clone()
+        profile: profile.clone()
+        pid: std.sys.Process.pid()
+    }
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(std.json.encode(req))
+    payload.push_byte('\n')
+    try {
+        std.sys.Net.send(fd, payload.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail IpcError { message: "Could not send secret request" }
+    }
+    let line = read_json_line(fd, MAX_RESPONSE_BYTES, CLIENT_RESPONSE_TIMEOUT_MS)?
+    if line.is_empty() {
+        fail IpcError { message: "secretd closed the request" }
+    }
+    let parsed = try {
+        std.json.decode<ClientResponse>(line)?
+    } catch {
+        std.json.Bad { .. } => fail IpcError { message: "secretd returned an invalid response" }
+    }
+    if parsed.ok {
+        let .Some(value) = parsed.value else {
+            fail IpcError { message: "secretd returned an invalid response" }
+        }
+        return value
+    }
+    fail IpcError { message: parsed.error ?? "Secret request failed" }
+}
+
+priv fn read_json_line(fd: std.os.Fd, max_bytes: u64, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { IpcError } {
+    let buf = std.bytes.Bytes.new()
+    let deadline = secretd.grants.saturating_add_u64(secretd.grants.now_millis(), timeout_ms)
+    while secretd.grants.now_millis() < deadline {
+        if buf.len() > max_bytes {
+            fail IpcError { message: "Request is too large" }
+        }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, max_bytes + 1u64 - buf.len())?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                continue
+            }
+            std.sys.IoError { .. } => fail IpcError { message: "Could not read secretd response" }
+        }
+        if n == 0u64 {
+            break
+        }
+        let view = buf.view_of()
+        let i: u64 = 0
+        while i < view.len {
+            if view[i] == '\n' {
+                let s = try {
+                    std.text.from_utf8_slice(view[0..i])?
+                } catch {
+                    std.Malformed {} => fail IpcError { message: "Invalid UTF-8 payload" }
+                }
+                return s
+            }
+            i += 1u64
+        }
+        if buf.len() > max_bytes {
+            fail IpcError { message: "Request is too large" }
+        }
+    }
+    if buf.is_empty() {
+        return ""
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed {} => fail IpcError { message: "Invalid UTF-8 payload" }
+    }
+}
+
+priv fn write_response(fd: std.os.Fd, resp: ClientResponse) needs { std.sys.Net } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(std.json.encode(resp))
+    payload.push_byte('\n')
+    let _ = try {
+        std.sys.Net.send(fd, payload.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub linear struct BoundServer {
+    pub listener: std.os.Fd
+    pub port: u16
+    pub token: str
+    pub runtime_path: str
+}
+
+pub fn BoundServer.bind(runtime_path: str) -> BoundServer needs { std.sys.Net, std.sys.Fs, std.sys.Random, secretd.tray.TraySys } fails { IpcError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        port: 0u16
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32 })?
+    } catch {
+        std.sys.IoError { .. } => fail IpcError { message: "Could not start request server" }
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        fail IpcError { message: "Could not configure request server" }
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            fail IpcError { message: "Could not determine request server port" }
+        }
+    }
+    let token_raw = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            fail IpcError { message: "Could not generate server token" }
+        }
+    }
+    let token = std.enc.base64_str(token_raw.view_of(), .Standard)
+    let endpoint = EndpointFile {
+        version: 1u8
+        host: "127.0.0.1"
+        port
+        token: token.clone()
+    }
+    let ep_bytes = std.bytes.Bytes.new()
+    ep_bytes.push_str(std.json.encode(endpoint))
+    ep_bytes.push_byte('\n')
+    let write_err: Option<str> = try {
+        secretd.vault.atomic_write_private(runtime_path, ep_bytes.view_of())?
+        Option<str>.None
+    } catch {
+        secretd.vault.VaultError { message } => .Some(message)
+    }
+    if write_err is .Some(msg) {
+        std.sys.Net.close_quiet(move listener)
+        fail IpcError { message: msg }
+    }
+    BoundServer {
+        listener: move listener
+        port
+        token
+        runtime_path: runtime_path.clone()
+    }
+}
+
+priv fn is_shutdown(shutdown: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(shutdown, { a => a.load(.Relaxed) })
+}
+
+pub fn BoundServer.close(move bound: BoundServer) needs { std.sys.Net, std.sys.Fs } {
+    let BoundServer { listener, runtime_path, .. } = move bound
+    std.sys.Net.close_quiet(move listener)
+    let _ = try {
+        std.sys.Fs.remove(runtime_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn run_server(
+    move bound: BoundServer,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+    aws_op_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    aws_login_tx: std.sync.Sink<u8>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    shutdown_fd: i32 = -1i32,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, secretd.tray.TraySys } {
+    let BoundServer { listener, port: _, token, runtime_path } = move bound
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try {
+            std.sys.Fs.remove(runtime_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(MAX_CONNECTIONS)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let i: u64 = 0
+        while i < WORKER_COUNT {
+            let t = fork {
+                loop {
+                    let fd_opt = try {
+                        Option<std.os.Fd>.Some(conn_ch.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed {} => Option<std.os.Fd>.None
+                    }
+                    let .Some(fd) = move fd_opt else { break }
+                    handle_connection(move fd, token, controller, aws_op_lock, aws_login_tx, shutdown)
+                }
+            }
+            workers.push_linear(move t)
+            i += 1u64
+        }
+
+        while !is_shutdown(shutdown) {
+            let accepted = try {
+                Option<std.os.Fd>.Some(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => Option<std.os.Fd>.None
+                std.sys.IoError { .. } => break
+            }
+            if move accepted is .Some(conn) {
+                match conn_ch.try_send(move conn) {
+                    .Ok(()) => {}
+                    .Err(.Full { item: rejected }) => {
+                        write_response(rejected, ClientResponse {
+                            ok: false
+                            error: .Some("Too many pending requests")
+                        })
+                        std.sys.Net.close_quiet(move rejected)
+                    }
+                    .Err(.Closed { item: rejected }) => {
+                        std.sys.Net.close_quiet(move rejected)
+                        break
+                    }
+                }
+            } else {
+                let timeout_ms: i32 = if shutdown_fd >= 0i32 { -1i32 } else { 25i32 }
+                let _ = secretd.tray.wait_readable(listener, shutdown_fd, timeout_ms)
+            }
+        }
+
+        std.sync.Channel.close(conn_ch)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn handle_connection(
+    move fd: std.os.Fd,
+    expected_token: str,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+    aws_op_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    aws_login_tx: std.sync.Sink<u8>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, secretd.tray.TraySys } {
+    defer std.sys.Net.close_quiet(move fd)
+    let result: Result<str, str> = try {
+        let line = read_json_line(fd, MAX_REQUEST_BYTES, 5_000u64)?
+        let req = try {
+            std.json.decode<ClientRequest>(line)?
+        } catch {
+            std.json.Bad { .. } => fail IpcError { message: "Invalid request" }
+        }
+        if !constant_time_equal(req.token, expected_token) {
+            fail IpcError { message: "Authentication failed" }
+        }
+        if req.version != 1u8 || req.pid == 0u32 {
+            fail IpcError { message: "Invalid request" }
+        }
+        if req.action == "get" {
+            let .Some(secret) = req.secret else { fail IpcError { message: "Invalid request" } }
+            if secret.is_empty() { fail IpcError { message: "Invalid request" } }
+            .Ok(handle_secret_request(secret, req.pid, fd, controller, shutdown)?)
+        } else if req.action == "aws-credentials" {
+            let .Some(profile) = req.profile else { fail IpcError { message: "Invalid request" } }
+            if profile.is_empty() { fail IpcError { message: "Invalid request" } }
+            .Ok(handle_aws_request(profile, req.pid, fd, controller, aws_op_lock, shutdown)?)
+        } else if req.action == "aws-login" {
+            let preview_err = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    let _ = c.preview_aws_login()?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            if preview_err is .Some(msg) {
+                fail IpcError { message: msg }
+            }
+            let _ = aws_login_tx.try_send(1u8)
+            .Ok("AWS SSO refresh started in secretd; your browser will open if sign-in is needed")
+        } else {
+            fail IpcError { message: "Invalid request" }
+        }
+    } catch {
+        IpcError { message } => .Err(message)
+    }
+
+    match result {
+        .Ok(value) => write_response(fd, ClientResponse { ok: true, value: .Some(value) })
+        .Err(error) => write_response(fd, ClientResponse { ok: false, error: .Some(error) })
+    }
+}
+
+priv fn inspect_request_process(
+    pid: u32,
+    fd: std.os.Fd,
+) -> (bool, Vec<secretd.process.ProcessIdentity>) needs { secretd.tray.TraySys, std.sys.Process, std.sys.Fs } fails { IpcError } {
+    let verified = secretd.process.verify_connection_owner(pid, fd)
+    let tree = try {
+        secretd.process.inspect_process_tree(pid, 12u64)?
+    } catch {
+        secretd.process.ProcessError { message } => fail IpcError { message }
+    }
+    if tree.is_empty() {
+        fail IpcError { message: "Unable to inspect the requesting process" }
+    }
+    (verified, tree)
+}
+
+priv fn handle_secret_request(
+    secret: str,
+    pid: u32,
+    fd: std.os.Fd,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, secretd.tray.TraySys } fails { IpcError } {
+    let (verified, tree) = inspect_request_process(pid, fd)?
+    let outcome_res = std.sync.Shared.with_mutex(controller, { mut c =>
+        try {
+            Result<secretd.controller.RequestOutcome, str>.Ok(c.begin_request(secret, tree.view_of(), verified)?)
+        } catch {
+            secretd.vault.VaultError { message } => Result<secretd.controller.RequestOutcome, str>.Err(message)
+        }
+    })
+    let outcome = match outcome_res {
+        .Ok(o) => o
+        .Err(msg) => fail IpcError { message: msg }
+    }
+    match outcome {
+        .Immediate { value } => {
+            secretd.tray.notify_state()
+            value
+        }
+        .Pending { id } => {
+            secretd.tray.notify_state()
+            let deadline = secretd.grants.saturating_add_u64(secretd.grants.now_millis(), REQUEST_TIMEOUT_MS)
+            while secretd.grants.now_millis() < deadline && !is_shutdown(shutdown) {
+                let res = std.sync.Shared.with_mutex(controller, { mut c => c.take_secret_resolution(id) })
+                if res is .Some(resolution) {
+                    secretd.tray.notify_state()
+                    match resolution {
+                        .Approved => {
+                            let released = std.sync.Shared.with_mutex(controller, { mut c =>
+                                try {
+                                    Result<str, str>.Ok(c.release_after_approval(secret)?)
+                                } catch {
+                                    secretd.vault.VaultError { message } => Result<str, str>.Err(message)
+                                }
+                            })
+                            match released {
+                                .Ok(val) => return val
+                                .Err(msg) => fail IpcError { message: msg }
+                            }
+                        }
+                        .Denied => fail IpcError { message: "Request denied or timed out" }
+                        .Failed { error } => fail IpcError { message: error }
+                    }
+                }
+                std.sys.Clock.sleep(std.time.millis(25i64))
+            }
+            std.sync.Shared.with_mutex(controller, { mut c => c.timeout_request(id) })
+            secretd.tray.notify_state()
+            fail IpcError { message: "Request denied or timed out" }
+        }
+    }
+}
+
+priv fn handle_aws_request(
+    profile: str,
+    pid: u32,
+    fd: std.os.Fd,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+    aws_op_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, secretd.tray.TraySys } fails { IpcError } {
+    let (verified, tree) = inspect_request_process(pid, fd)?
+    let outcome_res = std.sync.Shared.with_mutex(controller, { mut c =>
+        try {
+            Result<secretd.controller.AwsRequestOutcome, str>.Ok(c.begin_aws_request(profile, tree.view_of(), verified)?)
+        } catch {
+            secretd.vault.VaultError { message } => Result<secretd.controller.AwsRequestOutcome, str>.Err(message)
+        }
+    })
+    let outcome = match outcome_res {
+        .Ok(o) => o
+        .Err(msg) => fail IpcError { message: msg }
+    }
+    let level: secretd.aws.AwsAccessLevel = match outcome {
+        .Immediate { level } => level
+        .Denied => fail IpcError { message: "AWS credential request denied" }
+        .Pending { id } => {
+            secretd.tray.notify_state()
+            let deadline = secretd.grants.saturating_add_u64(secretd.grants.now_millis(), AWS_REQUEST_TIMEOUT_MS)
+            let decided: Option<secretd.aws.AwsAccessLevel> = .None
+            while secretd.grants.now_millis() < deadline && !is_shutdown(shutdown) {
+                let res = std.sync.Shared.with_mutex(controller, { mut c => c.take_aws_resolution(id) })
+                if res is .Some(resolution) {
+                    secretd.tray.notify_state()
+                    match resolution {
+                        .Approved { level: lv } => {
+                            decided = .Some(lv)
+                            break
+                        }
+                        .Denied => fail IpcError { message: "AWS credential request denied or timed out" }
+                    }
+                }
+                std.sys.Clock.sleep(std.time.millis(25i64))
+            }
+            let .Some(lv) = decided else {
+                std.sync.Shared.with_mutex(controller, { mut c => c.timeout_aws_request(id) })
+                secretd.tray.notify_state()
+                fail IpcError { message: "AWS credential request denied or timed out" }
+            }
+            lv
+        }
+    }
+
+    let creds_res = std.sync.Shared.with_mutex(aws_op_lock, { mut _guard =>
+        fetch_aws_credentials_locked(profile, level, controller)
+    })
+
+    secretd.tray.notify_state()
+    if creds_res is .Ok(creds) {
+        return std.json.encode(creds)
+    }
+    let err_msg = match creds_res {
+        .Err(msg) => msg.clone()
+        .Ok(_) => "Could not encode AWS credentials"
+    }
+    fail IpcError { message: err_msg }
+}
+
+priv fn fetch_aws_credentials_locked(
+    profile: str,
+    level: secretd.aws.AwsAccessLevel,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+) -> Result<secretd.aws.AwsCredentialProcessOutput, str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, secretd.tray.TraySys } {
+    let ctx_res = std.sync.Shared.with_mutex(controller, { mut c =>
+        try {
+            Result<secretd.aws.AwsSettings, str>.Ok(c.aws_credential_context()?)
+        } catch {
+            secretd.vault.VaultError { message } => Result<secretd.aws.AwsSettings, str>.Err(message)
+        }
+    })
+    let settings = match ctx_res {
+        .Ok(s) => s
+        .Err(msg) => return .Err(msg)
+    }
+    let first = try {
+        Result<secretd.aws.AwsCredentialProcessOutput, str>.Ok(secretd.aws.fetch_credentials(mut settings, profile, level)?)
+    } catch {
+        secretd.aws.AwsError { message } => Result<secretd.aws.AwsCredentialProcessOutput, str>.Err(message)
+    }
+    let persist_err = std.sync.Shared.with_mutex(controller, { mut c =>
+        try {
+            c.persist_aws_settings(settings)?
+            Option<str>.None
+        } catch {
+            secretd.vault.VaultError { message } => .Some(message)
+        }
+    })
+    if persist_err is .Some(msg) {
+        return .Err(msg)
+    }
+    match first {
+        .Ok(creds) => .Ok(creds.clone())
+        .Err(err) if secretd.aws.is_session_expired_error(err) => {
+            let prep_res = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    Result<secretd.aws.AwsSettings, str>.Ok(c.prepare_aws_login()?)
+                } catch {
+                    secretd.vault.VaultError { message } => Result<secretd.aws.AwsSettings, str>.Err(message)
+                }
+            })
+            let login_settings = match prep_res {
+                .Ok(s) => s
+                .Err(msg) => return .Err(msg)
+            }
+            secretd.tray.notify_state()
+            let login_err = run_aws_login_flow(login_settings, controller)
+            if login_err is .Some(msg) {
+                return .Err(msg)
+            }
+            let ref_res = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    Result<secretd.aws.AwsSettings, str>.Ok(c.aws_credential_context()?)
+                } catch {
+                    secretd.vault.VaultError { message } => Result<secretd.aws.AwsSettings, str>.Err(message)
+                }
+            })
+            let refreshed = match ref_res {
+                .Ok(s) => s
+                .Err(msg) => return .Err(msg)
+            }
+            let second = try {
+                Result<secretd.aws.AwsCredentialProcessOutput, str>.Ok(secretd.aws.fetch_credentials(mut refreshed, profile, level)?)
+            } catch {
+                secretd.aws.AwsError { message } => Result<secretd.aws.AwsCredentialProcessOutput, str>.Err(message)
+            }
+            let p2_err = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    c.persist_aws_settings(refreshed)?
+                    Option<str>.None
+                } catch {
+                    secretd.vault.VaultError { message } => .Some(message)
+                }
+            })
+            if p2_err is .Some(msg) {
+                return .Err(msg)
+            }
+            second
+        }
+        .Err(err) => .Err(err.clone())
+    }
+}
+
+pub fn run_aws_login_worker(
+    rx: std.sync.Channel<u8>,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+    aws_op_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, secretd.tray.TraySys } {
+    loop {
+        let got = try {
+            let _ = rx.recv()?
+            true
+        } catch {
+            std.sync.ChannelClosed {} => false
+        }
+        if !got {
+            break
+        }
+        let err_opt: Option<str> = std.sync.Shared.with_mutex(aws_op_lock, { mut _guard =>
+            let prep_res = std.sync.Shared.with_mutex(controller, { mut c =>
+                try {
+                    Result<secretd.aws.AwsSettings, str>.Ok(c.prepare_aws_login()?)
+                } catch {
+                    secretd.vault.VaultError { message } => Result<secretd.aws.AwsSettings, str>.Err(message)
+                }
+            })
+            let settings = match prep_res {
+                .Ok(s) => s
+                .Err(msg) => return Option<str>.Some(msg)
+            }
+            secretd.tray.notify_state()
+            run_aws_login_flow(settings, controller)
+        })
+        if err_opt is .Some(err) {
+            std.sync.Shared.with_mutex(controller, { mut c =>
+                c.complete_aws_login(.Err(err))
+            })
+            secretd.tray.notify_state()
+        }
+    }
+}
+
+pub fn run_aws_login_flow(
+    initial_settings: secretd.aws.AwsSettings,
+    controller: std.sync.Shared<std.sync.Mutex<secretd.controller.Controller>>,
+) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, secretd.tray.TraySys } {
+    let settings = initial_settings.clone()
+    let discovery_err: Option<str> = try {
+        secretd.aws.discover_accounts(mut settings)?
+        Option<str>.None
+    } catch {
+        secretd.aws.AwsError { message } => .Some(message)
+    }
+
+    let final_err: Option<str> = match discovery_err {
+        .Some(err) if secretd.aws.is_session_expired_error(err) => {
+            let login_err: Option<str> = try {
+                secretd.aws.login_with_browser(mut settings, { auth =>
+                    std.sync.Shared.with_mutex(controller, { mut c =>
+                        c.set_aws_login_status(.AwaitingUser { authorization: auth.clone() })
+                    })
+                    secretd.tray.notify_state()
+                })?
+                Option<str>.None
+            } catch {
+                secretd.aws.AwsError { message } => .Some(message)
+            }
+            if login_err is .Some(lerr) {
+                std.sync.Shared.with_mutex(controller, { mut c =>
+                    c.complete_aws_login(.Err(lerr.clone()))
+                })
+                secretd.tray.notify_state()
+                return .Some(lerr)
+            }
+            std.sync.Shared.with_mutex(controller, { mut c =>
+                c.set_aws_login_status(.Discovering)
+            })
+            secretd.tray.notify_state()
+            try {
+                secretd.aws.discover_accounts(mut settings)?
+                Option<str>.None
+            } catch {
+                secretd.aws.AwsError { message } => .Some(message)
+            }
+        }
+        other => other
+    }
+
+    std.sync.Shared.with_mutex(controller, { mut c =>
+        match final_err {
+            .None => c.complete_aws_login(.Ok(settings))
+            .Some(err) => c.complete_aws_discovery_failure(settings, err)
+        }
+    })
+    secretd.tray.notify_state()
+    .None
+}
+
+test "token comparison checks length and contents" {
+    assert constant_time_equal("abc", "abc")
+    assert !constant_time_equal("abc", "abd")
+    assert !constant_time_equal("abc", "abcx")
+}
+
+test "end to end ipc secret request approval over loopback tcp" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, secretd.tray.TraySys } {
+        let dir = std.r#test.TempDir.with_prefix("secretd-ipc-e2e-")?
+        defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let vault_path = std.path.join(dir.path(), "vault.json")
+        let runtime_path = std.path.join(dir.path(), "runtime.json")
+
+        let ctrl = secretd.controller.Controller.new(vault_path)
+        ctrl.create_vault("correct horse")?
+        ctrl.save_secret("services/demo/token", "s3cr3t-value", .None)?
+
+        let bound = BoundServer.bind(runtime_path)?
+        let shared_ctrl = std.sync.Shared.new_mutex(move ctrl)
+        defer std.sync.Shared.release_mutex(move shared_ctrl)
+        let aws_lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move aws_lock)
+        let shutdown = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move shutdown)
+        let login_ch = std.sync.Channel.new<u8>(4u64)
+        defer std.sync.Channel.release(move login_ch)
+        let login_tx = login_ch.sink()
+        defer std.sync.Sink.release(move login_tx)
+        let bound_ch = std.sync.Channel.new<BoundServer>(1u64)
+        defer std.sync.Channel.close_drain(move bound_ch) { move b => BoundServer.close(move b) }
+        let _ = match bound_ch.try_send(move bound) {
+            .Ok(()) => true
+            .Err(.Full { item: b }) => { BoundServer.close(move b); false }
+            .Err(.Closed { item: b }) => { BoundServer.close(move b); false }
+        }
+
+        scope {
+            let server = fork {
+                let b_opt = try {
+                    Option<BoundServer>.Some(bound_ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed {} => Option<BoundServer>.None
+                }
+                if move b_opt is .Some(srv) {
+                    run_server(move srv, shared_ctrl, aws_lock, login_tx, shutdown)
+                }
+            }
+            let approver = fork {
+                let wait_ch = std.sync.Channel.new<u8>(1u64)
+                defer std.sync.Channel.release(move wait_ch)
+                let deadline = secretd.grants.saturating_add_u64(secretd.grants.now_millis(), 5_000u64)
+                while secretd.grants.now_millis() < deadline {
+                    let approved = std.sync.Shared.with_mutex(shared_ctrl, { mut c =>
+                        let snap = c.snapshot()
+                        if !snap.pending.is_empty() {
+                            let id = snap.pending[0].id.clone()
+                            let _ = try { c.respond(id, .Once, .None, .None)?; true } catch { secretd.vault.VaultError { .. } => false }
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    if approved { break }
+                    let _ = wait_ch.recv_timeout(10_000_000u64)
+                }
+            }
+
+            let got = try {
+                Result<str, str>.Ok(get_secret(runtime_path, "services/demo/token")?)
+            } catch {
+                IpcError { message } => .Err(message)
+            }
+            std.tasks.Task.join_ok(move approver)
+            std.sync.Shared.with(shutdown, { a => a.store(true, .Relaxed) })
+            std.tasks.Task.join_ok(move server)
+            assert got == .Ok("s3cr3t-value")
+        }
+    }
+}

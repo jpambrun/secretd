@@ -1,0 +1,208 @@
+namespace secretd
+
+@derive(Eq, Show)
+pub enum Mode {
+    Desktop { pub detach: bool, pub show: bool }
+    Get { pub secret: str }
+    AwsCredentials { pub profile: str }
+    AwsLogin
+    Help
+}
+
+pub fn parse_mode(arguments: [str]) -> Option<Mode> {
+    if arguments.len == 0u64 {
+        return .Some(.Desktop { detach: true, show: false })
+    }
+    if arguments.len == 1u64 {
+        let a0 = arguments[0]
+        if a0 == "--show" {
+            return .Some(.Desktop { detach: true, show: true })
+        }
+        if a0 == "desktop" {
+            return .Some(.Desktop { detach: true, show: false })
+        }
+        if a0 == "--help" || a0 == "-h" || a0 == "help" {
+            return .Some(.Help)
+        }
+        return .None
+    }
+    if arguments.len == 2u64 {
+        let a0 = arguments[0]
+        let a1 = arguments[1]
+        if a0 == "desktop" && a1 == "--show" {
+            return .Some(.Desktop { detach: true, show: true })
+        }
+        if a0 == "desktop" && a1 == "--foreground" {
+            return .Some(.Desktop { detach: false, show: false })
+        }
+        if a0 == "get" {
+            return .Some(.Get { secret: a1.clone() })
+        }
+        if a0 == "aws" && a1 == "login" {
+            return .Some(.AwsLogin)
+        }
+        return .None
+    }
+    if arguments.len == 3u64 {
+        let a0 = arguments[0]
+        let a1 = arguments[1]
+        let a2 = arguments[2]
+        if a0 == "desktop" && a1 == "--foreground" && a2 == "--show" {
+            return .Some(.Desktop { detach: false, show: true })
+        }
+        if a0 == "aws" && a1 == "credentials" {
+            return .Some(.AwsCredentials { profile: a2.clone() })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn usage(code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("""
+Usage:
+  secretd                    Run the tray application
+  secretd --show             Open the desktop window
+  secretd desktop --foreground
+                             Run attached for diagnostics
+  secretd get <secret-name>  Request a secret
+  secretd aws login          Start AWS IAM Identity Center login
+  secretd aws credentials <profile>
+                             AWS credential_process helper
+""")
+    code
+}
+
+priv fn launch_desktop(show: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, secretd.tray.TraySys } {
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("secretd: could not locate the secretd executable")
+            return 1u8
+        }
+    }
+    if !secretd.tray.spawn_detached(exe, show) {
+        std.sys.Stdio.eprintln("secretd: could not start the desktop process")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_get(secret: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let runtime_path = secretd.paths.cli_runtime_path() catch {
+        secretd.paths.PathError { message } => {
+            std.sys.Stdio.eprintln("secretd: $message")
+            return 1u8
+        }
+    }
+    let value = secretd.ipc.get_secret(runtime_path, secret) catch {
+        secretd.ipc.IpcError { message } => {
+            std.sys.Stdio.eprintln("secretd: $message")
+            return 1u8
+        }
+    }
+    let ok = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(value))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("secretd: failed to write secret to stdout")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_aws_credentials(profile: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let runtime_path = secretd.paths.cli_runtime_path() catch {
+        secretd.paths.PathError { message } => {
+            std.sys.Stdio.eprintln("secretd: $message")
+            return 1u8
+        }
+    }
+    let value = secretd.ipc.get_aws_credentials(runtime_path, profile) catch {
+        secretd.ipc.IpcError { message } => {
+            std.sys.Stdio.eprintln("secretd: $message")
+            return 1u8
+        }
+    }
+    let line = "$value\n"
+    let ok = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("secretd: failed to write credentials to stdout")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_aws_login() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let runtime_path = secretd.paths.cli_runtime_path() catch {
+        secretd.paths.PathError { message } => {
+            std.sys.Stdio.eprintln("secretd: $message")
+            return 1u8
+        }
+    }
+    let message = secretd.ipc.start_aws_login(runtime_path) catch {
+        secretd.ipc.IpcError { message } => {
+            std.sys.Stdio.eprintln("secretd: $message")
+            return 1u8
+        }
+    }
+    let line = "$message\n"
+    let ok = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("secretd: failed to write output")
+        return 1u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+        http.DnsLookup
+        http.Client.Live
+        ui.WindowHost
+        ui.desktop.DesktopSys
+        ui.desktop.Host.Live
+        secretd.tray.TraySys
+    } {
+        let args = std.os.args()
+        match parse_mode(args.view_of()) {
+            .Some(.Desktop { detach: true, show }) => launch_desktop(show)
+            .Some(.Desktop { detach: false, show }) => secretd.ui.run_desktop(show)
+            .Some(.Get { secret }) => run_get(secret)
+            .Some(.AwsCredentials { profile }) => run_aws_credentials(profile)
+            .Some(.AwsLogin) => run_aws_login()
+            .Some(.Help) => usage(0u8)
+            .None => usage(1u8)
+        }
+    }
+}
+
+test "dispatches desktop and cli modes" {
+    assert parse_mode([]) == .Some(.Desktop { detach: true, show: false })
+    assert parse_mode(["--show"]) == .Some(.Desktop { detach: true, show: true })
+    assert parse_mode(["desktop"]) == .Some(.Desktop { detach: true, show: false })
+    assert parse_mode(["desktop", "--show"]) == .Some(.Desktop { detach: true, show: true })
+    assert parse_mode(["desktop", "--foreground"]) == .Some(.Desktop { detach: false, show: false })
+    assert parse_mode(["desktop", "--foreground", "--show"]) == .Some(.Desktop { detach: false, show: true })
+    assert parse_mode(["get", "service/token"]) == .Some(.Get { secret: "service/token" })
+    assert parse_mode(["--help"]) == .Some(.Help)
+    assert parse_mode(["aws", "credentials", "prod"]) == .Some(.AwsCredentials { profile: "prod" })
+    assert parse_mode(["aws", "login"]) == .Some(.AwsLogin)
+    assert parse_mode(["get"]) == .None
+}

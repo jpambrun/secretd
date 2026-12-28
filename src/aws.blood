@@ -1,0 +1,616 @@
+namespace secretd.aws
+
+pub const AUTHORIZATION_CODE_GRANT: str = "authorization_code"
+pub const REFRESH_TOKEN_GRANT: str = "refresh_token"
+pub const SSO_SCOPE: str = "sso:account:access"
+priv const EXPIRY_SKEW_SECONDS: u64 = 60u64
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RegisterClientBody {
+    client_name: str
+    client_type: str
+    scopes: Vec<str>
+    grant_types: Vec<str>
+    redirect_uris: Vec<str>
+    issuer_url: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RegisterClientResponse {
+    client_id: Option<str> = .None
+    client_secret: Option<str> = .None
+    client_secret_expires_at: Option<i64> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CreateTokenAuthCodeBody {
+    client_id: str
+    client_secret: str
+    grant_type: str
+    redirect_uri: str
+    code_verifier: str
+    code: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CreateTokenRefreshBody {
+    client_id: str
+    client_secret: str
+    grant_type: str
+    refresh_token: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CreateTokenResponse {
+    access_token: Option<str> = .None
+    expires_in: Option<i64> = .None
+    refresh_token: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct OidcErrorBody {
+    error: Option<str> = .None
+    error_description: Option<str> = .None
+    reason: Option<str> = .None
+    message: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AccountInfoDto {
+    account_id: Option<str> = .None
+    account_name: Option<str> = .None
+    email_address: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ListAccountsResponse {
+    account_list: Vec<AccountInfoDto> = []
+    next_token: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RoleInfoDto {
+    role_name: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ListAccountRolesResponse {
+    role_list: Vec<RoleInfoDto> = []
+    next_token: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RoleCredentialsDto {
+    access_key_id: Option<str> = .None
+    secret_access_key: Option<str> = .None
+    session_token: Option<str> = .None
+    expiration: Option<i64> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GetRoleCredentialsResponse {
+    role_credentials: Option<RoleCredentialsDto> = .None
+}
+
+priv fn aws_dns_suffix(sso_region: str) -> str {
+    if sso_region.starts_with("cn-") {
+        "amazonaws.com.cn"
+    } else {
+        "amazonaws.com"
+    }
+}
+
+pub fn oidc_base_url(sso_region: str) -> str {
+    "https://oidc.$sso_region.${aws_dns_suffix(sso_region)}"
+}
+
+pub fn portal_base_url(sso_region: str) -> str {
+    "https://portal.sso.$sso_region.${aws_dns_suffix(sso_region)}"
+}
+
+pub fn browser_authorization_endpoint(sso_region: str) -> str {
+    "${oidc_base_url(sso_region)}/authorize"
+}
+
+priv fn response_body_text(resp: http.ClientResponse) -> str {
+    std.text.from_utf8_slice(resp.body.view_of()) catch { std.Malformed {} => "<non-utf8 response>" }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed {} => s.clone() }
+}
+
+priv fn error_type_header(resp: http.ClientResponse) -> str {
+    match resp.headers.get("x-amzn-errortype") {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+priv fn is_unauthorized_portal_error(resp: http.ClientResponse) -> bool {
+    let err_type = error_type_header(resp)
+    resp.status == 401u16 || err_type.starts_with("UnauthorizedException")
+}
+
+priv fn parse_oidc_error(resp: http.ClientResponse) -> (str, str, Option<str>) {
+    let err_type = error_type_header(resp)
+    let text = response_body_text(resp)
+    let decoded = try {
+        Option<OidcErrorBody>.Some(std.json.decode<OidcErrorBody>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option<OidcErrorBody>.None
+    }
+    match decoded {
+        .Some(body) => {
+            let code = match body.error {
+                .Some(e) if !e.is_empty() => e
+                _ => err_type
+            }
+            let detail = match body.error_description {
+                .Some(d) if !d.is_empty() => d
+                _ => match body.message {
+                    .Some(m) if !m.is_empty() => m
+                    _ => if !code.is_empty() { code.clone() } else { "HTTP ${resp.status}" }
+                }
+            }
+            (code, detail, body.reason)
+        }
+        .None => (err_type, if text.is_empty() { "HTTP ${resp.status}" } else { text }, .None)
+    }
+}
+
+priv fn required_field(value: Option<str>, label: str) -> str fails { AwsError } {
+    match value {
+        .Some(v) if !v.is_empty() => v.clone()
+        _ => fail AwsError { message: "AWS SSO did not return $label" }
+    }
+}
+
+priv fn token_from_response(
+    resp: CreateTokenResponse,
+    fallback_refresh: Option<str>,
+) -> AwsSsoToken needs { std.sys.Clock } fails { AwsError } {
+    let access_token = required_field(resp.access_token, "SSO access token")?
+    let expires_in = resp.expires_in ?? 0i64
+    if expires_in <= 0i64 {
+        fail AwsError { message: "AWS SSO returned an invalid token expiration" }
+    }
+    let refresh = match resp.refresh_token {
+        .Some(r) if !r.is_empty() => r.clone()
+        _ => match fallback_refresh {
+            .Some(fb) => fb.clone()
+            .None => ""
+        }
+    }
+    AwsSsoToken {
+        access_token
+        access_token_expires_at: secretd.grants.saturating_add_u64(
+            secretd.grants.now_seconds(),
+            expires_in.to_u64(),
+        )
+        refresh_token: refresh
+    }
+}
+
+priv fn execute_http(req: http.ClientRequest, context: str) -> http.ClientResponse needs { http.Client } fails { AwsError } {
+    try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail AwsError { message: "$context: ${err.describe()}" }
+    }
+}
+
+pub fn ensure_registration(mut settings: AwsSettings) needs { http.Client, std.sys.Clock } fails { AwsError } {
+    let now_limit = secretd.grants.saturating_add_u64(secretd.grants.now_seconds(), EXPIRY_SKEW_SECONDS)
+    let valid = match settings.registration {
+        .Some(reg) => reg.client_secret_expires_at > now_limit && !reg.authorization_endpoint.is_empty()
+        .None => false
+    }
+    if valid {
+        return
+    }
+    let url = "${oidc_base_url(settings.sso_region)}/client/register"
+    let body = RegisterClientBody {
+        client_name: "secretd"
+        client_type: "public"
+        scopes: [SSO_SCOPE]
+        grant_types: [AUTHORIZATION_CODE_GRANT, REFRESH_TOKEN_GRANT]
+        redirect_uris: [REDIRECT_URI]
+        issuer_url: settings.start_url.clone()
+    }
+    let req = http.ClientRequest.post(url)
+        .with_json(body)
+        .with_timeout(http.ClientTimeout { total_ms: 30_000u64 })
+    let resp = execute_http(req, "Could not register secretd with AWS SSO")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let (_, detail, _) = parse_oidc_error(resp)
+        fail AwsError { message: "Could not register secretd with AWS SSO: $detail" }
+    }
+    let text = response_body_text(resp)
+    let output = try {
+        std.json.decode<RegisterClientResponse>(text)?
+    } catch {
+        std.json.Bad { .. } => fail AwsError { message: "Could not register secretd with AWS SSO: invalid response" }
+    }
+    let exp = output.client_secret_expires_at ?? -1i64
+    if exp < 0i64 {
+        fail AwsError { message: "AWS SSO returned an invalid client expiration" }
+    }
+    settings.registration = .Some(AwsOidcRegistration {
+        client_id: required_field(output.client_id, "OIDC client ID")?
+        client_secret: required_field(output.client_secret, "OIDC client secret")?
+        client_secret_expires_at: exp.to_u64()
+        authorization_endpoint: browser_authorization_endpoint(settings.sso_region)
+    })
+    settings.token = .None
+}
+
+pub fn renew_access_token(mut settings: AwsSettings) needs { http.Client, std.sys.Clock } fails { AwsError } {
+    let now_limit = secretd.grants.saturating_add_u64(secretd.grants.now_seconds(), EXPIRY_SKEW_SECONDS)
+    let .Some(reg) = settings.registration else {
+        fail AwsError { message: AWS_SESSION_EXPIRED }
+    }
+    if reg.client_secret_expires_at <= now_limit {
+        fail AwsError { message: AWS_SESSION_EXPIRED }
+    }
+    let previous_refresh = match settings.token {
+        .Some(tok) if !tok.refresh_token.is_empty() => tok.refresh_token.clone()
+        _ => fail AwsError { message: AWS_SESSION_EXPIRED }
+    }
+    let url = "${oidc_base_url(settings.sso_region)}/token"
+    let body = CreateTokenRefreshBody {
+        client_id: reg.client_id.clone()
+        client_secret: reg.client_secret.clone()
+        grant_type: REFRESH_TOKEN_GRANT
+        refresh_token: previous_refresh.clone()
+    }
+    let req = http.ClientRequest.post(url)
+        .with_json(body)
+        .with_timeout(http.ClientTimeout { total_ms: 30_000u64 })
+    let resp = execute_http(req, "Could not refresh AWS SSO session")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let err_type = error_type_header(resp)
+        let (code, detail, reason) = parse_oidc_error(resp)
+        let is_invalid_grant = err_type.starts_with("InvalidGrantException") || code == "invalid_grant"
+        let is_expired_token = err_type.starts_with("ExpiredTokenException") || code == "expired_token"
+        let is_invalid_client = err_type.starts_with("InvalidClientException") || code == "invalid_client"
+        let is_unauth_client = err_type.starts_with("UnauthorizedClientException") || code == "unauthorized_client"
+        let is_invalid_req = err_type.starts_with("InvalidRequestException") || code == "invalid_request"
+        let is_generic_invalid_req = is_invalid_req && (reason is .None)
+        if is_invalid_grant || is_expired_token || is_invalid_client || is_unauth_client || is_generic_invalid_req {
+            settings.token = .None
+            if is_invalid_client || is_unauth_client || is_invalid_req {
+                settings.registration = .None
+            }
+            fail AwsError { message: AWS_SESSION_EXPIRED }
+        }
+        fail AwsError { message: "Could not refresh AWS SSO session: $detail" }
+    }
+    let text = response_body_text(resp)
+    let output = try {
+        std.json.decode<CreateTokenResponse>(text)?
+    } catch {
+        std.json.Bad { .. } => fail AwsError { message: "Could not refresh AWS SSO session: invalid response" }
+    }
+    settings.token = .Some(token_from_response(output, .Some(previous_refresh))?)
+}
+
+pub fn refresh_access_token(mut settings: AwsSettings) needs { http.Client, std.sys.Clock } fails { AwsError } {
+    if settings.token is .Some(tok) && !token_expired(tok) {
+        return
+    }
+    renew_access_token(mut settings)?
+}
+
+pub fn login_with_browser(
+    mut settings: AwsSettings,
+    on_browser_ready: |AwsBrowserAuthorization| -> () from { on_browser_ready },
+) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random } fails { AwsError } {
+    settings.validate()?
+    let browser = BrowserLogin.open()?
+    defer BrowserLogin.close(move browser)
+    ensure_registration(mut settings)?
+    let .Some(reg) = settings.registration else {
+        fail AwsError { message: "AWS OIDC client registration is unavailable" }
+    }
+    let auth_url = browser.authorization_url(reg.authorization_endpoint, reg.client_id)?
+    on_browser_ready(AwsBrowserAuthorization {
+        url: auth_url
+        expires_at: secretd.grants.saturating_add_u64(secretd.grants.now_seconds(), LOGIN_TIMEOUT_MS / 1_000u64)
+    })
+    let code = browser.wait_for_code(LOGIN_TIMEOUT_MS)?
+    let url = "${oidc_base_url(settings.sso_region)}/token"
+    let body = CreateTokenAuthCodeBody {
+        client_id: reg.client_id.clone()
+        client_secret: reg.client_secret.clone()
+        grant_type: AUTHORIZATION_CODE_GRANT
+        redirect_uri: browser.redirect_uri.clone()
+        code_verifier: browser.verifier.clone()
+        code
+    }
+    let req = http.ClientRequest.post(url)
+        .with_json(body)
+        .with_timeout(http.ClientTimeout { total_ms: 30_000u64 })
+    let resp = execute_http(req, "AWS SSO login failed")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let (_, detail, _) = parse_oidc_error(resp)
+        fail AwsError { message: "AWS SSO login failed: $detail" }
+    }
+    let text = response_body_text(resp)
+    let output = try {
+        std.json.decode<CreateTokenResponse>(text)?
+    } catch {
+        std.json.Bad { .. } => fail AwsError { message: "AWS SSO login failed: invalid response" }
+    }
+    settings.token = .Some(token_from_response(output, .None)?)
+}
+
+pub fn fetch_credentials(
+    mut settings: AwsSettings,
+    profile: str,
+    level: AwsAccessLevel,
+) -> AwsCredentialProcessOutput needs { http.Client, std.sys.Clock } fails { AwsError } {
+    settings.validate()?
+    refresh_access_token(mut settings)?
+    let target = settings.target(profile)?
+    let access_token = match settings.token {
+        .Some(tok) => {
+            if token_expired(tok) {
+                fail AwsError { message: AWS_SESSION_EXPIRED }
+            }
+            tok.access_token.clone()
+        }
+        .None => fail AwsError { message: AWS_SESSION_EXPIRED }
+    }
+    let url = "${portal_base_url(settings.sso_region)}/federation/credentials"
+    append_query_param(mut url, "account_id", target.account_id)
+    append_query_param(mut url, "role_name", target.role(level))
+    let base_req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: 30_000u64 })
+    let req = try {
+        base_req.with_header("x-amz-sso_bearer_token", access_token)?
+    } catch {
+        _ => fail AwsError { message: "Invalid AWS access token header" }
+    }
+    let resp = execute_http(req, "Could not get ${level.label()} credentials for '${target.profile}'")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        if is_unauthorized_portal_error(resp) {
+            fail AwsError { message: AWS_SESSION_EXPIRED }
+        }
+        let (_, detail, _) = parse_oidc_error(resp)
+        fail AwsError { message: "Could not get ${level.label()} credentials for '${target.profile}': $detail" }
+    }
+    let text = response_body_text(resp)
+    let output = try {
+        std.json.decode<GetRoleCredentialsResponse>(text)?
+    } catch {
+        std.json.Bad { .. } => fail AwsError { message: "AWS SSO did not return valid role credentials" }
+    }
+    let .Some(creds) = output.role_credentials else {
+        fail AwsError { message: "AWS SSO did not return role credentials" }
+    }
+    let exp_ms = creds.expiration ?? -1i64
+    if exp_ms < 0i64 {
+        fail AwsError { message: "AWS SSO returned an invalid credential expiration" }
+    }
+    let exp_secs_ns = (exp_ms / 1_000i64) * 1_000_000_000i64
+    let expiration = std.time.format_rfc3339(std.time.Timestamp { ns: exp_secs_ns })
+    AwsCredentialProcessOutput {
+        version: 1u8
+        access_key_id: required_field(creds.access_key_id, "access key ID")?
+        secret_access_key: required_field(creds.secret_access_key, "secret access key")?
+        session_token: required_field(creds.session_token, "session token")?
+        expiration
+        account_id: target.account_id
+    }
+}
+
+pub fn discover_accounts(mut settings: AwsSettings) needs { http.Client, std.sys.Clock } fails { AwsError } {
+    settings.validate()?
+    refresh_access_token(mut settings)?
+    let access_token = match settings.token {
+        .Some(tok) => {
+            if token_expired(tok) {
+                fail AwsError { message: AWS_SESSION_EXPIRED }
+            }
+            tok.access_token.clone()
+        }
+        .None => fail AwsError { message: AWS_SESSION_EXPIRED }
+    }
+    let accounts: Vec<AwsDiscoveredAccount> = []
+    let next_token: Option<str> = .None
+    loop {
+        let requested = next_token.clone()
+        let url = "${portal_base_url(settings.sso_region)}/assignment/accounts"
+        if requested is .Some(tok) && !tok.is_empty() {
+            append_query_param(mut url, "next_token", tok)
+        }
+        let base_req = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { total_ms: 30_000u64 })
+        let req = try {
+            base_req.with_header("x-amz-sso_bearer_token", access_token)?
+        } catch {
+            _ => fail AwsError { message: "Invalid AWS access token header" }
+        }
+        let resp = execute_http(req, "Could not list AWS accounts")?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            if is_unauthorized_portal_error(resp) {
+                fail AwsError { message: AWS_SESSION_EXPIRED }
+            }
+            let (_, detail, _) = parse_oidc_error(resp)
+            fail AwsError { message: "Could not list AWS accounts: $detail" }
+        }
+        let text = response_body_text(resp)
+        let output = try {
+            std.json.decode<ListAccountsResponse>(text)?
+        } catch {
+            std.json.Bad { .. } => fail AwsError { message: "Could not list AWS accounts: invalid response" }
+        }
+        for account in output.account_list {
+            let account_id = required_field(account.account_id, "account ID")?
+            let roles = list_account_roles(settings.sso_region, access_token, account_id)?
+            let account_name = match account.account_name {
+                .Some(n) => n.clone()
+                .None => ""
+            }
+            let email_address = match account.email_address {
+                .Some(e) => e.clone()
+                .None => ""
+            }
+            accounts.push(AwsDiscoveredAccount {
+                account_id
+                account_name
+                email_address
+                roles
+            })
+        }
+        next_token = output.next_token
+        let done = match next_token {
+            .None => true
+            .Some(t) => t.is_empty() || (requested is .Some(r) && r == t)
+        }
+        if done {
+            break
+        }
+    }
+    accounts.sort_by { (left: AwsDiscoveredAccount, right: AwsDiscoveredAccount) -> Ordering =>
+        let c = ascii_lower_str(left.account_name).cmp(ascii_lower_str(right.account_name))
+        if c is .Equal {
+            left.account_id.cmp(right.account_id)
+        } else {
+            c
+        }
+    }
+    let seen = Set.new<str>()
+    let deduped: Vec<AwsDiscoveredAccount> = []
+    for account in accounts {
+        if seen.insert(account.account_id.clone()) {
+            deduped.push(account.clone())
+        }
+    }
+    let kept_targets: Vec<AwsTarget> = []
+    for target in settings.targets {
+        let keep = for account in deduped {
+            if account.account_id == target.account_id
+                && account.roles.contains(target.read_only_role)
+                && account.roles.contains(target.admin_role)
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if keep {
+            kept_targets.push(target.clone())
+        }
+    }
+    settings.targets = move kept_targets
+    settings.discovered_accounts = move deduped
+    settings.discovery_complete = true
+    settings.validate()?
+}
+
+priv fn list_account_roles(
+    sso_region: str,
+    access_token: str,
+    account_id: str,
+) -> Vec<str> needs { http.Client } fails { AwsError } {
+    let roles: Vec<str> = []
+    let next_token: Option<str> = .None
+    loop {
+        let requested = next_token.clone()
+        let url = "${portal_base_url(sso_region)}/assignment/roles"
+        append_query_param(mut url, "account_id", account_id)
+        if requested is .Some(tok) && !tok.is_empty() {
+            append_query_param(mut url, "next_token", tok)
+        }
+        let base_req = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { total_ms: 30_000u64 })
+        let req = try {
+            base_req.with_header("x-amz-sso_bearer_token", access_token)?
+        } catch {
+            _ => fail AwsError { message: "Invalid AWS access token header" }
+        }
+        let resp = execute_http(req, "Could not list roles for AWS account $account_id")?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            if is_unauthorized_portal_error(resp) {
+                fail AwsError { message: AWS_SESSION_EXPIRED }
+            }
+            let (_, detail, _) = parse_oidc_error(resp)
+            fail AwsError { message: "Could not list roles for AWS account $account_id: $detail" }
+        }
+        let text = response_body_text(resp)
+        let output = try {
+            std.json.decode<ListAccountRolesResponse>(text)?
+        } catch {
+            std.json.Bad { .. } => fail AwsError { message: "Could not list roles for AWS account $account_id: invalid response" }
+        }
+        for role in output.role_list {
+            if role.role_name is .Some(name) && !name.is_empty() {
+                roles.push(name.clone())
+            }
+        }
+        next_token = output.next_token
+        let done = match next_token {
+            .None => true
+            .Some(t) => t.is_empty() || (requested is .Some(r) && r == t)
+        }
+        if done {
+            break
+        }
+    }
+    roles.sort_by { (a: str, b: str) -> Ordering =>
+        ascii_lower_str(a).cmp(ascii_lower_str(b))
+    }
+    let unique: Vec<str> = []
+    for role in roles {
+        if unique.is_empty() || unique[unique.len() - 1] != role {
+            unique.push(role.clone())
+        }
+    }
+    unique
+}
+
+test "aws settings validation rejects invalid portal urls and profiles" {
+    let valid = AwsSettings {
+        start_url: "https://example.awsapps.com/start"
+        sso_region: "ca-central-1"
+        targets: [AwsTarget {
+            profile: "prod"
+            account_id: "123456789012"
+            read_only_role: "ReadOnly"
+            admin_role: "Administrator"
+            r#region: "ca-central-1"
+        }]
+    }
+    valid.validate() catch { AwsError { .. } => assert false }
+
+    let bad_url = AwsSettings { start_url: "http://example.awsapps.com/start", ..valid }
+    let ok_bad_url = try { bad_url.validate()?; true } catch { AwsError { .. } => false }
+    assert !ok_bad_url
+
+    let bad_profile = try { validate_aws_profile("bad profile!")?; true } catch { AwsError { .. } => false }
+    assert !bad_profile
+}

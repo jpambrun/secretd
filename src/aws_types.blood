@@ -1,0 +1,304 @@
+namespace secretd.aws
+
+pub const AWS_SESSION_EXPIRED: str = "AWS SSO session has expired"
+
+@derive(Eq, Show)
+pub struct AwsError {
+    pub message: str
+}
+
+pub fn is_session_expired_error(error: str) -> bool {
+    error == AWS_SESSION_EXPIRED
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum AwsAccessLevel {
+    ReadOnly
+    Admin
+}
+
+pub fn AwsAccessLevel.label(level: AwsAccessLevel) -> str {
+    match level {
+        .ReadOnly => "read-only"
+        .Admin => "admin"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AwsTarget {
+    pub profile: str
+    pub account_id: str
+    pub read_only_role: str
+    pub admin_role: str
+    @std.Json(rename: "region", omit_empty)
+    pub r#region: str = ""
+}
+
+pub fn AwsTarget.role(target: AwsTarget, level: AwsAccessLevel) -> str {
+    match level {
+        .ReadOnly => target.read_only_role.clone()
+        .Admin => target.admin_role.clone()
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AwsDiscoveredAccount {
+    pub account_id: str
+    pub account_name: str
+    pub email_address: str
+    pub roles: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AwsOidcRegistration {
+    pub client_id: str
+    pub client_secret: str
+    pub client_secret_expires_at: u64
+    @std.Json(omit_empty)
+    pub authorization_endpoint: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AwsSsoToken {
+    pub access_token: str
+    pub access_token_expires_at: u64
+    @std.Json(omit_empty)
+    pub refresh_token: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AwsSettings {
+    pub start_url: str
+    pub sso_region: str
+    pub targets: Vec<AwsTarget>
+    @std.Json(omit_empty)
+    pub discovered_accounts: Vec<AwsDiscoveredAccount> = []
+    pub discovery_complete: bool = false
+    @std.Json(omit_empty)
+    pub registration: Option<AwsOidcRegistration> = .None
+    @std.Json(omit_empty)
+    pub token: Option<AwsSsoToken> = .None
+}
+
+@derive(Eq, Show)
+pub struct AwsConfiguration {
+    pub start_url: str
+    pub sso_region: str
+    pub targets: Vec<AwsTarget>
+}
+
+@derive(Eq, Show)
+pub struct AwsSettingsSummary {
+    pub configuration: AwsConfiguration
+    pub discovered_accounts: Vec<AwsDiscoveredAccount>
+    pub discovery_complete: bool
+    pub logged_in: bool
+    pub access_token_expires_at: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct AwsBrowserAuthorization {
+    pub url: str
+    pub expires_at: u64
+}
+
+@derive(Eq, Show)
+pub enum AwsLoginStatus {
+    Idle
+    Starting
+    AwaitingUser { pub authorization: AwsBrowserAuthorization }
+    Discovering
+    LoggedIn { pub expires_at: u64 }
+    Failed { pub error: str }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "PascalCase")
+pub struct AwsCredentialProcessOutput {
+    pub version: u8
+    pub access_key_id: str
+    pub secret_access_key: str
+    pub session_token: str
+    pub expiration: str
+    pub account_id: str
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32u32 || c == 127u32 || (c >= 0x80u32 && c <= 0x9Fu32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_identifier(value: str, label: str) fails { AwsError } {
+    if value.trim() != value || value.is_empty() || value.len() > 128 || has_control_char(value) {
+        fail AwsError { message: "$label is invalid" }
+    }
+}
+
+pub fn validate_aws_profile(profile: str) fails { AwsError } {
+    if profile.is_empty() || profile.len() > 128 {
+        fail AwsError { message: "AWS profile is invalid" }
+    }
+    let i: u64 = 0
+    while i < profile.len() {
+        let b = profile.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if !ok {
+            fail AwsError { message: "AWS profile is invalid" }
+        }
+        i += 1
+    }
+}
+
+pub fn token_expired(token: AwsSsoToken) -> bool needs { std.sys.Clock } {
+    token.access_token_expires_at <= secretd.grants.saturating_add_u64(secretd.grants.now_seconds(), 60u64)
+}
+
+pub fn AwsSettings.validate(settings: AwsSettings) fails { AwsError } {
+    if !settings.start_url.starts_with("https://") || has_control_char(settings.start_url) {
+        fail AwsError { message: "AWS access portal URL must be an HTTPS URL" }
+    }
+    validate_identifier(settings.sso_region, "SSO region")?
+    let profiles = Set.new<str>()
+    for target in settings.targets {
+        validate_aws_profile(target.profile)?
+        if !profiles.insert(target.profile.clone()) {
+            fail AwsError { message: "AWS profile '${target.profile}' is duplicated" }
+        }
+        if target.account_id.len() != 12 || !is_ascii_digits(target.account_id) {
+            fail AwsError { message: "AWS profile '${target.profile}' has an invalid account ID" }
+        }
+        validate_identifier(target.read_only_role, "read-only role")?
+        validate_identifier(target.admin_role, "admin role")?
+        if !target.r#region.is_empty() {
+            validate_identifier(target.r#region, "AWS region")?
+        }
+    }
+    let accounts = Set.new<str>()
+    for account in settings.discovered_accounts {
+        if account.account_id.len() != 12
+            || !is_ascii_digits(account.account_id)
+            || !accounts.insert(account.account_id.clone())
+        {
+            fail AwsError { message: "AWS discovery contains an invalid account ID" }
+        }
+        if has_control_char(account.account_name) || has_control_char(account.email_address) {
+            fail AwsError { message: "AWS discovery contains invalid account metadata" }
+        }
+        for role in account.roles {
+            validate_identifier(role, "AWS role")?
+        }
+    }
+    if !settings.discovered_accounts.is_empty() {
+        for target in settings.targets {
+            let found: Option<AwsDiscoveredAccount> = .None
+            for account in settings.discovered_accounts {
+                if account.account_id == target.account_id {
+                    found = .Some(account.clone())
+                    break
+                }
+            }
+            let .Some(account) = found else {
+                fail AwsError {
+                    message: "AWS profile '${target.profile}' refers to an account that is no longer assigned"
+                }
+            }
+            if !account.roles.contains(target.read_only_role)
+                || !account.roles.contains(target.admin_role)
+            {
+                fail AwsError {
+                    message: "AWS profile '${target.profile}' refers to a role that is no longer assigned"
+                }
+            }
+        }
+    }
+}
+
+pub fn AwsSettings.target(settings: AwsSettings, profile: str) -> AwsTarget fails { AwsError } {
+    for target in settings.targets {
+        if target.profile == profile {
+            return target.clone()
+        }
+    }
+    fail AwsError { message: "AWS profile '$profile' is not configured in secretd" }
+}
+
+pub fn AwsSettings.logged_in(settings: AwsSettings) -> bool needs { std.sys.Clock } {
+    match settings.token {
+        .Some(tok) => !tok.refresh_token.is_empty() || !token_expired(tok)
+        .None => false
+    }
+}
+
+pub fn AwsSettings.summary(settings: AwsSettings) -> AwsSettingsSummary needs { std.sys.Clock } {
+    let expires: Option<u64> = match settings.token {
+        .Some(tok) => .Some(tok.access_token_expires_at)
+        .None => .None
+    }
+    AwsSettingsSummary {
+        configuration: AwsConfiguration {
+            start_url: settings.start_url.clone()
+            sso_region: settings.sso_region.clone()
+            targets: settings.targets.clone()
+        }
+        discovered_accounts: settings.discovered_accounts.clone()
+        discovery_complete: settings.discovery_complete
+        logged_in: settings.logged_in()
+        access_token_expires_at: expires
+    }
+}
+
+pub fn AwsSettings.update_configuration(mut settings: AwsSettings, configuration: AwsConfiguration) fails { AwsError } {
+    let connection_changed = settings.start_url != configuration.start_url
+        || settings.sso_region != configuration.sso_region
+    settings.start_url = configuration.start_url.clone()
+    settings.sso_region = configuration.sso_region.clone()
+    settings.targets = configuration.targets.clone()
+    settings.validate()?
+    if connection_changed {
+        settings.registration = .None
+        settings.token = .None
+        settings.discovered_accounts.clear()
+        settings.discovery_complete = false
+        settings.targets.clear()
+    }
+}
+
+pub fn AwsSettings.from_configuration(configuration: AwsConfiguration) -> AwsSettings fails { AwsError } {
+    let settings = AwsSettings {
+        start_url: configuration.start_url.clone()
+        sso_region: configuration.sso_region.clone()
+        targets: configuration.targets.clone()
+        discovered_accounts: []
+        discovery_complete: false
+        registration: .None
+        token: .None
+    }
+    settings.validate()?
+    settings
+}
