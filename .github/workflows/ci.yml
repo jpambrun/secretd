@@ -3,8 +3,12 @@ name: CI
 on:
   push:
     branches:
-      - "**"
+      - "main"
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -26,8 +30,15 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Cache Blood packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/blood/v1
+          key: ${{ runner.os }}-blood-pkg-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
       - name: Check, lint, test, and build release binary
         run: |
+          blood pkg fetch
           blood check
           blood lint
           blood test

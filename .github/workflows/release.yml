@@ -33,8 +33,15 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Cache Blood packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/blood/v1
+          key: ${{ runner.os }}-blood-pkg-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
       - name: Build macOS archive
         run: |
+          blood pkg fetch
           blood check
           mkdir -p build staging/secretd-macos
           blood build --release secretd.main -o build/secretd
