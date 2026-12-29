@@ -1,24 +1,25 @@
-homebrew_rustup_bin := "/opt/homebrew/opt/rustup/bin"
+blood_bin := env_var("HOME") + "/.blood/bin"
 install_dir := env_var_or_default("SECRETD_INSTALL_DIR", env_var("HOME") + "/bin")
 
-export PATH := if path_exists(homebrew_rustup_bin + "/cargo") == "true" {
-    homebrew_rustup_bin + ":" + env_var("PATH")
+export PATH := if path_exists(blood_bin + "/blood") == "true" {
+    blood_bin + ":" + env_var("PATH")
 } else {
     env_var("PATH")
 }
 
 check:
-    cargo fmt -- --check
-    cargo clippy --all-targets -- -D warnings
-    cargo test
+    blood check
+    blood lint
+    blood test
 
 run:
-    cargo run --release --bin secretd
+    blood run secretd.main
 
 build:
-    cargo build --release --bin secretd
+    mkdir -p build
+    blood build --release secretd.main -o build/secretd
 
 install: build
     mkdir -p "{{install_dir}}"
-    install -m 755 target/release/secretd "{{install_dir}}/secretd"
+    install -m 755 build/secretd "{{install_dir}}/secretd"
     @echo "Installed secretd to {{install_dir}}/secretd"

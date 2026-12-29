@@ -1,0 +1,215 @@
+namespace secretd.grants
+
+pub const MAX_GRANT_SECONDS: u64 = 3_600u64
+pub const DEFAULT_GRANT_SECONDS: u64 = 1_800u64
+pub const GRANT_EXTENSION_SECONDS: u64 = 900u64
+
+@derive(Eq, Show)
+pub struct GrantError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct Grant {
+    pub id: str
+    pub resource: str
+    pub process: secretd.process.ProcessIdentity
+    pub created_at: u64
+    pub expires_at: u64
+}
+
+pub struct GrantStore {
+    grants: Vec<Grant> = []
+}
+
+pub fn now_millis() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        0u64
+    } else {
+        (ns / 1_000_000i64).to_u64()
+    }
+}
+
+pub fn now_seconds() -> u64 needs { std.sys.Clock } {
+    now_millis() / 1_000u64
+}
+
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+pub fn saturating_sub_u64(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+pub fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if std.u64.MAX / a < b { std.u64.MAX } else { a * b }
+}
+
+pub fn new_uuid_v4() -> str needs { std.sys.Random } {
+    let u = try {
+        std.Uuid.v4()?
+    } catch {
+        std.os.Errno { .. } => std.Uuid.nil()
+    }
+    u.text()
+}
+
+pub fn GrantStore.new() -> GrantStore {
+    GrantStore { grants: [] }
+}
+
+pub fn GrantStore.add(
+    mut store: GrantStore,
+    resource: str,
+    process: secretd.process.ProcessIdentity,
+    seconds: u64,
+) -> Grant needs { std.sys.Clock, std.sys.Random } fails { GrantError } {
+    if seconds == 0u64 || seconds > MAX_GRANT_SECONDS {
+        fail GrantError {
+            message: "Grant duration must be between 1 and $MAX_GRANT_SECONDS seconds"
+        }
+    }
+    let now = now_millis()
+    let grant = Grant {
+        id: new_uuid_v4()
+        resource: resource.clone()
+        process: process.clone()
+        created_at: now
+        expires_at: saturating_add_u64(now, saturating_mul_u64(seconds, 1_000u64))
+    }
+    store.grants.push(grant.clone())
+    grant
+}
+
+pub fn GrantStore.find(
+    mut store: GrantStore,
+    secret: str,
+    process_tree: [secretd.process.ProcessIdentity],
+) -> Option<Grant> needs { std.sys.Clock } {
+    store.cleanup()
+    for process in process_tree {
+        let i = store.grants.len()
+        while i > 0 {
+            i -= 1
+            if store.grants[i].resource == secret
+                && secretd.process.same_process(store.grants[i].process, process)
+            {
+                return .Some(store.grants[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn GrantStore.list(mut store: GrantStore) -> Vec<Grant> needs { std.sys.Clock } {
+    store.cleanup()
+    let out = store.grants.clone()
+    out.sort_by { (a: Grant, b: Grant) -> Ordering =>
+        if a.expires_at < b.expires_at {
+            .Less
+        } else if a.expires_at > b.expires_at {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+pub fn GrantStore.revoke(mut store: GrantStore, id: str) -> Option<Grant> {
+    let i: u64 = 0
+    while i < store.grants.len() {
+        if store.grants[i].id == id {
+            let removed = store.grants.remove(i) catch { std.NotFound {} => return .None }
+            return .Some(move removed)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn GrantStore.extend(mut store: GrantStore, id: str) -> Option<Grant> needs { std.sys.Clock } {
+    store.cleanup()
+    let now = now_millis()
+    let cap = saturating_add_u64(now, saturating_mul_u64(MAX_GRANT_SECONDS, 1_000u64))
+    let ext = saturating_mul_u64(GRANT_EXTENSION_SECONDS, 1_000u64)
+    let i: u64 = 0
+    while i < store.grants.len() {
+        if store.grants[i].id == id {
+            let next = saturating_add_u64(store.grants[i].expires_at, ext)
+            store.grants[i].expires_at = if next < cap { next } else { cap }
+            return .Some(store.grants[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn GrantStore.cleanup(mut store: GrantStore) needs { std.sys.Clock } {
+    let now = now_millis()
+    let kept: Vec<Grant> = []
+    for grant in store.grants {
+        if grant.expires_at > now {
+            kept.push(grant.clone())
+        }
+    }
+    store.grants = move kept
+}
+
+priv fn sample_process() -> secretd.process.ProcessIdentity {
+    secretd.process.ProcessIdentity {
+        pid: 42u32
+        ppid: 1u32
+        started_at: "start"
+        executable: "/bin/tool"
+        command: "tool"
+    }
+}
+
+test "matches a secret" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = GrantStore.new()
+        let _ = store.add("aws/key", sample_process(), 30u64) catch { GrantError { .. } => assert false }
+        assert store.find("aws/key", [sample_process()]) is .Some(_)
+        assert store.find("aws/other", [sample_process()]) is .None
+    }
+}
+
+test "a grant for an ancestor matches its descendants" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let ancestor = sample_process()
+        let child = secretd.process.ProcessIdentity {
+            pid: 43u32
+            ppid: ancestor.pid
+            started_at: "child-start"
+            executable: "/bin/child"
+            command: "child"
+        }
+        let store = GrantStore.new()
+        let _ = store.add("token", ancestor, 30u64)?
+        assert store.find("token", [child, ancestor]) is .Some(_)
+    }
+}
+
+test "extensions add fifteen minutes and cap remaining time at one hour" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = GrantStore.new()
+        let grant = store.add("token", sample_process(), DEFAULT_GRANT_SECONDS) catch {
+            GrantError { .. } => {
+                assert false
+                return
+            }
+        }
+        let .Some(first) = store.extend(grant.id) else { assert false; return }
+        let .Some(second) = store.extend(grant.id) else { assert false; return }
+        let .Some(third) = store.extend(grant.id) else { assert false; return }
+        assert first.expires_at == grant.expires_at + 15u64 * 60u64 * 1_000u64
+        assert second.expires_at == grant.expires_at + 30u64 * 60u64 * 1_000u64
+        assert third.expires_at <= now_millis() + MAX_GRANT_SECONDS * 1_000u64
+    }
+}

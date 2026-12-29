@@ -1,0 +1,441 @@
+namespace secretd.aws
+
+pub const REDIRECT_URI: str = "http://127.0.0.1/oauth/callback"
+pub const LOGIN_TIMEOUT_MS: u64 = 10u64 * 60u64 * 1_000u64
+priv const MAX_CALLBACK_BYTES: u64 = 16u64 * 1024u64
+
+pub linear struct BrowserLogin {
+    listener: std.os.Fd
+    pub port: u16
+    pub redirect_uri: str
+    pub verifier: str
+    pub state: str
+}
+
+pub fn BrowserLogin.open() -> BrowserLogin needs { std.sys.Net, std.sys.Random } fails { AwsError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        port: 0u16
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 })?
+    } catch {
+        std.sys.IoError { .. } => fail AwsError { message: "Could not listen for AWS sign-in" }
+    }
+    let ok_nb = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok_nb {
+        std.sys.Net.close_quiet(move listener)
+        fail AwsError { message: "Could not configure AWS sign-in listener" }
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            fail AwsError { message: "Could not determine AWS sign-in port" }
+        }
+    }
+    let verifier = try {
+        random_url_token()?
+    } catch {
+        AwsError { message } => {
+            std.sys.Net.close_quiet(move listener)
+            fail AwsError { message }
+        }
+    }
+    let state = try {
+        random_url_token()?
+    } catch {
+        AwsError { message } => {
+            std.sys.Net.close_quiet(move listener)
+            fail AwsError { message }
+        }
+    }
+    BrowserLogin {
+        listener: move listener
+        port
+        redirect_uri: "http://127.0.0.1:$port/oauth/callback"
+        verifier
+        state
+    }
+}
+
+pub fn BrowserLogin.close(move login: BrowserLogin) needs { std.sys.Net } {
+    let BrowserLogin { listener, .. } = move login
+    std.sys.Net.close_quiet(move listener)
+}
+
+pub fn BrowserLogin.authorization_url(login: BrowserLogin, endpoint: str, client_id: str) -> str fails { AwsError } {
+    let parsed = try {
+        std.url.parse(endpoint)?
+    } catch {
+        std.Malformed {} => fail AwsError { message: "AWS returned an invalid authorization URL" }
+    }
+    if parsed.scheme != "https" || parsed.host.is_empty() {
+        fail AwsError { message: "AWS returned an invalid authorization URL" }
+    }
+    let out = parsed.text.clone()
+    append_query_param(mut out, "response_type", "code")
+    append_query_param(mut out, "client_id", client_id)
+    append_query_param(mut out, "redirect_uri", login.redirect_uri)
+    append_query_param(mut out, "state", login.state)
+    append_query_param(mut out, "code_challenge_method", "S256")
+    append_query_param(mut out, "code_challenge", code_challenge(login.verifier))
+    append_query_param(mut out, "scopes", SSO_SCOPE)
+    out
+}
+
+pub fn append_query_param(mut url: str, key: str, value: str) {
+    if url.contains("?") {
+        url.push("&")
+    } else {
+        url.push("?")
+    }
+    std.url.push_query(mut url, key, value, .Form)
+}
+
+pub fn BrowserLogin.wait_for_code(login: BrowserLogin, wait_ms: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { AwsError } {
+    let deadline = secretd.grants.saturating_add_u64(secretd.grants.now_millis(), wait_ms)
+    while secretd.grants.now_millis() < deadline {
+        let accepted = try {
+            Option<std.os.Fd>.Some(std.sys.Net.accept_nonblocking(login.listener)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Option<std.os.Fd>.None
+            std.sys.IoError { .. } => fail AwsError { message: "Could not receive the AWS sign-in callback" }
+        }
+        if move accepted is .Some(stream) {
+            let outcome = read_callback(move stream, login.redirect_uri, login.state)
+            if outcome is .Some(res) {
+                match res {
+                    .Ok(code) => return code
+                    .Err(msg) => fail AwsError { message: msg }
+                }
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+    }
+    fail AwsError { message: "AWS sign-in timed out; try again" }
+}
+
+priv fn read_callback(
+    move stream: std.os.Fd,
+    redirect_uri: str,
+    expected_state: str,
+) -> Option<Result<str, str>> needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move stream)
+    let buf = std.bytes.Bytes.new()
+    let read_deadline = secretd.grants.saturating_add_u64(secretd.grants.now_millis(), 2_000u64)
+    let have_headers = false
+    while secretd.grants.now_millis() < read_deadline && buf.len() < MAX_CALLBACK_BYTES {
+        let remaining = MAX_CALLBACK_BYTES - buf.len()
+        let chunk = try {
+            std.sys.Net.recv_upto(stream, mut buf, remaining)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                continue
+            }
+            std.sys.IoError { .. } => return .None
+        }
+        if chunk == 0u64 {
+            break
+        }
+        if contains_crlf_crlf(buf.view_of()) {
+            have_headers = true
+            break
+        }
+    }
+    if !have_headers && buf.is_empty() {
+        return .None
+    }
+    let text = buf.to_str() catch { std.Malformed {} => return .None }
+    let first_line = match text.find("\r\n") catch { std.NotFound {} => text.len() } {
+        pos => text[0..pos].clone()
+    }
+    let result = parse_callback(first_line, redirect_uri, expected_state)
+    let (status, message) = match result {
+        .Some(.Ok(_)) => (
+            "200 OK",
+            "AWS sign-in received. You can return to secretd and close this tab.",
+        )
+        .Some(.Err(_)) => (
+            "200 OK",
+            "AWS sign-in was not completed. Return to secretd to try again.",
+        )
+        .None => (
+            "400 Bad Request",
+            "This callback does not match the current sign-in attempt.",
+        )
+    }
+    let response = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${message.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n$message"
+    let _ = try {
+        std.sys.Net.send(stream, std.bytes.of_str(response))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    result
+}
+
+priv fn contains_crlf_crlf(bytes: [u8]) -> bool {
+    if bytes.len < 4u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i + 3u64 < bytes.len {
+        if bytes[i] == '\r'
+            && bytes[i + 1u64] == '\n'
+            && bytes[i + 2u64] == '\r'
+            && bytes[i + 3u64] == '\n'
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn random_url_token() -> str needs { std.sys.Random } fails { AwsError } {
+    let bytes = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => fail AwsError { message: "Could not generate random token" }
+    }
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+pub fn code_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1u64
+        }
+        let start = i
+        while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '\t' {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+pub fn parse_callback(
+    request: str,
+    redirect_uri: str,
+    expected_state: str,
+) -> Option<Result<str, str>> {
+    let parts = split_ws(request)
+    if parts.len() < 2u64 || parts[0] != "GET" {
+        return .None
+    }
+    let target = parts[1].clone()
+    if !target.starts_with("/oauth/callback?") {
+        return .None
+    }
+    let resolved = try {
+        std.url.resolve(redirect_uri, target)?
+    } catch {
+        std.Malformed {} => return .None
+    }
+    if resolved.path != "/oauth/callback" {
+        return .None
+    }
+    let .Some(query) = resolved.query else {
+        return .None
+    }
+    let state: Option<str> = .None
+    let code: Option<str> = .None
+    let error: Option<str> = .None
+    let at: u64 = 0u64
+    while at < query.len() {
+        let param = try {
+            std.url.next_param(query, mut at)?
+        } catch {
+            std.NotFound {} => break
+            std.Malformed {} => return .None
+        }
+        if param.key == "state" {
+            if state is .Some(_) { return .None }
+            state = .Some(param.value)
+        } else if param.key == "code" {
+            if code is .Some(_) { return .None }
+            code = .Some(param.value)
+        } else if param.key == "error" {
+            if error is .Some(_) { return .None }
+            error = .Some(param.value)
+        }
+    }
+    let .Some(actual_state) = state else { return .None }
+    if actual_state != expected_state {
+        return .None
+    }
+    if error is .Some(_) {
+        return .Some(.Err("AWS sign-in was declined or could not be completed; try again"))
+    }
+    match code {
+        .Some(c) if !c.is_empty() => .Some(.Ok(c))
+        _ => .None
+    }
+}
+
+test "pkce challenge matches the rfc 7636 vector" {
+    assert code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "browser authorization uses unique state and challenge without verifier" {
+    provide { std.sys.Host } {
+        let login = BrowserLogin.open()?
+        let other = BrowserLogin.open() catch { AwsError { .. } => { BrowserLogin.close(move login); assert false; return } }
+        defer BrowserLogin.close(move other)
+        defer BrowserLogin.close(move login)
+        assert login.state != other.state
+        assert login.verifier != other.verifier
+        let url_text = login.authorization_url(
+            "https://oidc.ca-central-1.amazonaws.com/authorize",
+            "client+id",
+        )?
+        assert !url_text.is_empty()
+        assert !url_text.contains(login.verifier)
+        let parsed = std.url.parse(url_text)?
+        let .Some(q) = parsed.query else { assert false; return }
+        assert std.url.query_param(q, "client_id")? == "client+id"
+        assert std.url.query_param(q, "redirect_uri")? == login.redirect_uri
+        assert std.url.query_param(q, "state")? == login.state
+        assert std.url.query_param(q, "response_type")? == "code"
+        assert std.url.query_param(q, "scopes")? == "sso:account:access"
+        assert std.url.query_param(q, "code_challenge_method")? == "S256"
+        assert std.url.query_param(q, "code_challenge")? == code_challenge(login.verifier)
+        let http_ok = try {
+            let _ = login.authorization_url("http://example.com/authorize", "id")?
+            true
+        } catch {
+            AwsError { .. } => false
+        }
+        assert !http_ok
+    }
+}
+
+test "callback rejects wrong state paths methods duplicates and empty codes" {
+    let invalid = [
+        "GET /oauth/callback?code=code&state=other HTTP/1.1",
+        "GET /oauth/callback?code=code HTTP/1.1",
+        "GET /favicon.ico?code=code&state=expected HTTP/1.1",
+        "POST /oauth/callback?code=code&state=expected HTTP/1.1",
+        "GET /oauth/callback?code=code&state=expected&state=other HTTP/1.1",
+        "GET /oauth/callback?code=code&code=other&state=expected HTTP/1.1",
+        "GET /oauth/callback?code=&state=expected HTTP/1.1",
+        "GET //example.com/oauth/callback?code=code&state=expected HTTP/1.1",
+        "GET /oauth/callback?error=access_denied&state=other HTTP/1.1",
+    ]
+    for req in invalid {
+        assert parse_callback(req, REDIRECT_URI, "expected") is .None
+    }
+    let decoded = parse_callback("GET /oauth/callback?code=a%2Bb&state=expected HTTP/1.1", REDIRECT_URI, "expected")
+    assert decoded is .Some(.Ok("a+b"))
+    let denied = parse_callback("GET /oauth/callback?error=access_denied&state=expected HTTP/1.1", REDIRECT_URI, "expected")
+    assert denied is .Some(.Err(_))
+}
+
+priv fn send_raw_callback(port: u16, target: str) -> str needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        port
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"
+    let _ = try {
+        std.sys.Net.send(fd, std.bytes.of_str(req))?
+        true
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut out, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0u64 { break }
+    }
+    out.to_str() catch { std.Malformed {} => "ERR" }
+}
+
+test "loopback callback ignores unrelated requests then completes and closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let login = BrowserLogin.open()?
+        defer BrowserLogin.close(move login)
+        let port = login.port
+        let state = login.state.clone()
+        let target = "/oauth/callback?code=browser-code&state=$state"
+        scope {
+            let sender = fork {
+                let r1 = send_raw_callback(port, "/favicon.ico")
+                assert r1.starts_with("HTTP/1.1 400")
+                let r2 = send_raw_callback(port, "/oauth/callback?code=bad&state=wrong")
+                assert r2.starts_with("HTTP/1.1 400")
+                let r3 = send_raw_callback(port, target)
+                assert r3.starts_with("HTTP/1.1 200")
+                assert r3.contains("Cache-Control: no-store")
+                assert !r3.contains("browser-code")
+            }
+            let code = try {
+                Result<str, str>.Ok(login.wait_for_code(2_000u64)?)
+            } catch {
+                AwsError { message } => .Err(message)
+            }
+            std.tasks.Task.join_ok(move sender)
+            assert code == .Ok("browser-code")
+        }
+    }
+}
+
+test "browser wait times out and accepts a verified denial" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let login = BrowserLogin.open() catch { AwsError { .. } => { assert false; return } }
+        defer BrowserLogin.close(move login)
+        let timed_out = try {
+            let _ = login.wait_for_code(20u64)?
+            ""
+        } catch {
+            AwsError { message } => message
+        }
+        assert timed_out.contains("timed out")
+        let port = login.port
+        let state = login.state.clone()
+        let target = "/oauth/callback?error=access_denied&state=$state"
+        scope {
+            let sender = fork {
+                let _ = send_raw_callback(port, target)
+            }
+            let err_msg = try {
+                let _ = login.wait_for_code(2_000u64)?
+                ""
+            } catch {
+                AwsError { message } => message
+            }
+            std.tasks.Task.join_ok(move sender)
+            assert err_msg.contains("declined")
+        }
+    }
+}
